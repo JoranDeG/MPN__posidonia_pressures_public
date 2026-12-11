@@ -1,0 +1,1836 @@
+---
+title: "Posidonia oceanica in the EU Mediterranean: 4 x 4 km pressure grid, priority index and quick-win conservation areas (EU and per country)"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  pdf_document:
+    toc: true
+    number_sections: true
+params:
+  run_pipeline: true        # TRUE = rebuild the raw grid from the raw data (slow)
+  exclude_pressures: "trawl"      # comma separated, e.g. "trawl" or "trawl,anchor"; "" = all pressures
+  moran_nsim: 999            # permutations for Moran's I
+  make_zoom_maps: false      # regional zoom maps (EU level only), saved to disk
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 10, fig.height = 6, out.width = "100%",
+                      dev = "png", dpi = 150)
+```
+
+# Overview
+
+The workflow has two stages that are deliberately separated.
+
+**Stage 1 - Raw grid (slow, run once).** A 4 x 4 km grid is built around the distribution of
+*Posidonia oceanica* (EU territory only). Every cell gets its raw pressure values (wastewater,
+desalination, finfish aquaculture, ports, river mouths, trawling, beaches, coastal construction,
+anchoring) and the EU country it belongs to. The result is saved as the **intermediary file**
+`GridProcessing/grid_4km_seagrass_pressures_raw.gpkg`. This stage only runs with
+`params$run_pipeline = TRUE`.
+
+**Stage 2 - Scoring and analysis (fast, run as often as you like).** Starting from the raw grid:
+
+* survey weights are applied and the quick-win index is computed. Changing the survey weights, the
+  feasibility scaling or the list of excluded pressures only needs this stage;
+* the spatial analysis (Moran's I, Getis-Ord Gi\*, moving windows, priority areas, bivariate classes,
+  figures) is run once for the **whole EU** and then separately for **each EU country**.
+
+The index, for each pressure *i* in a cell:
+
+* impact_i = Posidonia score x pressure intensity_i x impact weight_i
+* recoverable_i = impact_i x feasibility weight_i
+* quick-win (addressable impact) = sum of recoverable_i
+* ease = addressable impact / ecological impact (impact-weighted feasibility)
+
+**Excluding pressures.** There is one switch: `exclude_pressures` in the knit parameters (or in the YAML
+header). Everything downstream (impact weights, intensities, quick-win score, lead action, pressure
+diversity, figures, legends, output folder) adapts automatically. Results of each configuration are
+written to their own folder, so runs never overwrite each other.
+
+**Knitting.** `params$run_pipeline = FALSE` (default) skips Stage 1 and reads the intermediary file.
+Use *Knit with parameters...* to change `run_pipeline`, `exclude_pressures`, `moran_nsim`. The project
+root must be detected by `here::here()` (e.g. a `.Rproj` file).
+
+```{r packages}
+library(terra)
+library(dplyr)
+library(spdep)
+library(sf)
+library(ggplot2)
+library(tidyterra)
+library(rnaturalearth)
+library(biscale)
+library(patchwork)
+library(here)
+set.seed(42)
+
+banner <- function(x) cat("\n", strrep("=", 60), "\n", x, "\n", strrep("=", 60), "\n", sep = "")
+fmt_tbl <- function(x, caption = NULL) {
+  cat(knitr::kable(x, digits = 4, caption = caption, format = "pipe"), sep = "\n")
+  cat("\n")
+}
+```
+
+# Configuration (everything you may want to change is here)
+
+```{r config}
+# ---- Pressure registry: the single place where pressures are defined ----------
+# To add a pressure: add a row here, add its columns in Stage 1, add it to the survey csv.
+pressure_registry <- data.frame(
+  key        = c("wwt", "desal", "finfish", "ports", "river",
+                 "trawl", "beach", "construction", "anchor"),
+  label      = c("Wastewater", "Desalination", "Finfish aquaculture", "Ports", "River mouths",
+                 "Trawling", "Beaches", "Coastal construction", "Anchoring"),
+  source_col = c("wwt_count", "desal_count", "finfish_count", "ports_count", "river_count",
+                 "trawl_hours", "beach_area_m2", "construction_area_m2", "anchor_total_hour"),
+  colour     = c("#009E73", "#56B4E9", "#E69F00", "#CC79A7", "#8c510a",
+                 "#D55E00", "#F0E442", "#6a3d9a", "#0072B2"),
+  stringsAsFactors = FALSE
+)
+pressure_labels <- setNames(pressure_registry$label, pressure_registry$key)
+pressure_cols   <- setNames(pressure_registry$colour, pressure_registry$key)
+
+# ---- Pressure exclusion: controlled by params$exclude_pressures ----------------
+# (to hard-code instead, overwrite here, e.g. exclude_pressures <- c("trawl", "anchor"))
+exclude_pressures <- trimws(strsplit(params$exclude_pressures, ",")[[1]])
+exclude_pressures <- exclude_pressures[nzchar(exclude_pressures)]
+bad <- setdiff(exclude_pressures, pressure_registry$key)
+if (length(bad) > 0) stop("Unknown excluded pressures: ", paste(bad, collapse = ", "))
+pressure_keys <- setdiff(pressure_registry$key, exclude_pressures)
+if (length(pressure_keys) == 0) stop("All pressures have been excluded.")
+
+run_tag <- if (length(exclude_pressures) == 0) "all_pressures" else
+  paste0("excl_", paste(exclude_pressures, collapse = "-"))
+note_txt <- if (length(exclude_pressures) == 0) "" else
+  paste0("; excluded: ", paste(exclude_pressures, collapse = ", "))
+
+cat("Run tag:            ", run_tag, "\n")
+cat("Pressures included: ", paste(pressure_keys, collapse = ", "), "\n")
+cat("Pressures excluded: ", if (length(exclude_pressures) == 0) "none" else
+      paste(exclude_pressures, collapse = ", "), "\n")
+
+# ---- Survey weights settings -----------------------------------------------------
+survey_weights_file <- here::here("processed_datasets/output_survey", "survey_weights.csv")
+# "mean5" = mean / 5 | "minus1over4" = (mean - 1) / 4 | "squared" = (mean / 5)^2
+feasibility_scaling <- "mean5"
+desal_feasibility   <- NA   # NA = mean feasibility of the other included pressures
+
+# ---- EU countries ----------------------------------------------------------------
+eu_med_iso3 <- c("ESP", "FRA", "ITA", "MLT", "SVN", "HRV", "GRC", "CYP")
+country_names <- c(ESP = "Spain", FRA = "France", ITA = "Italy", MLT = "Malta",
+                   SVN = "Slovenia", HRV = "Croatia", GRC = "Greece", CYP = "Cyprus")
+
+# ---- Backdrop cities ----
+show_cities      <- TRUE
+n_cities_eu      <- 15    # labelled cities on the EU maps (largest first)
+n_cities_country <- 8    # labelled cities on country maps
+
+# ---- Spatial analysis settings -----------------------------------------------------
+gi_on            <- "rank"      # "rank" (robust to skew) or "raw"
+gi_distance_km   <- 12   # try 8, 12, 16
+moran_nsim       <- params$moran_nsim
+window_scales    <- c(8, 16, 32) # km
+delineation_km   <- 16
+min_area_cells   <- 3            # drop priority areas smaller than this
+lead_top_pct     <- 0.10         # lead-action map shows the top 10% of cells
+min_cells_country <- 30          # countries with fewer cells are not analysed separately
+bi_pal           <- "DkViolet"
+bi_style         <- "quantile"
+make_zoom_maps   <- isTRUE(params$make_zoom_maps)
+# country figures printed in this document (all figures are always saved as PNG)
+country_figs_to_print <- c("quickwin_priority_map", "bivariate_map", "impact_feasibility_map",
+                           "feasibility_impact_map", "quickwin_sites_map", "pressure_top_maps",
+                           "lead_action_map", "priority_areas_map", "hotspot_map",
+                           "decision_space", "composition")
+# ---- Applied management maps ----------------------------------------------------
+hi_impact_q       <- 0.75   # "high impact" = top 25% of cells by ecological impact (among impact > 0)
+site_pct          <- 0.10   # share of high-impact cells shown as most / least feasible
+top_pressure_pct  <- 0.10   # top 10% of cells per pressure
+feas_class_cuts   <- NULL   # NULL = terciles of ease; or fixed cut-offs, e.g. c(0.4, 0.6)
+
+# ---- Input files (Stage 1) ---------------------------------------------------------
+rivermouth_file <- here::here("processed_datasets/rivers", "mediterranean_river_mouths.gpkg")
+trawling_file   <- here::here("datasets/trawling", "F6 - georeferenced.tif")
+coastalconstruction_file <- here::here("processed_datasets/coastalconstruction",
+                                       "Construction_urban_CLIPPEDTOCOAST.gpkg")
+beaches_file <- here::here("processed_datasets/beaches", "beaches_med_3035.gpkg")
+wwt_file <- here::here("datasets/wastewater treatment",
+  "EMODnet_HA_WasteDisposal_UWWTD_TreatmentPlants_20250821",
+  "EMODnet_HA_WasteDisposal_UWWTD_TreatmentPlants_Locations_20250821.shp")
+desal_file   <- here::here("datasets/desalination plants", "desalination.gdb")
+ports_file   <- here::here("datasets/ports", "EMODnet_HA_MainPorts_Traffic_20251210",
+                           "EMODnet_HA_MainPorts_Ports2025_20251210.shp")
+finfish_file <- here::here("datasets/finfish", "finfish.gdb")
+anchoring_file <- here::here("datasets/anchoring", "raster_ancoraggi_finale.gdb")
+seagrass_file  <- here::here("datasets/posidonia", "Posidonia_oceanica_Mediterranean.gdb")
+seagrass_layer <- "Posidonia_oceanica_Mediterranean"
+eez_file <- here::here("datasets/EEZ_land_union_v4_202410", "EEZ_land_union_v4_202410.shp")
+
+# ---- Check that all input files exist ----------------------------------------------
+input_files <- c(
+  rivermouth_file          = rivermouth_file,
+  trawling_file            = trawling_file,
+  coastalconstruction_file = coastalconstruction_file,
+  beaches_file             = beaches_file,
+  wwt_file                 = wwt_file,
+  desal_file               = desal_file,
+  ports_file               = ports_file,
+  finfish_file             = finfish_file,
+  anchoring_file           = anchoring_file,
+  seagrass_file            = seagrass_file,
+  eez_file                 = eez_file
+)
+
+# file.exists() works for files and for .gdb folders; dir.exists() isn't needed
+missing <- input_files[!file.exists(input_files)]
+
+if (length(missing) > 0) {
+  stop(
+    "Missing input file(s):\n",
+    paste0("  - ", names(missing), ": ", missing, collapse = "\n"),
+    call. = FALSE
+  )
+}
+
+message("All ", length(input_files), " input files found.")
+
+# ---- Intermediary + output files ---------------------------------------------------
+raw_grid_file <- here::here("GridProcessing", "grid_4km_seagrass_pressures_raw.gpkg")
+scored_file   <- here::here("GridProcessing", paste0("grid_4km_scored_", run_tag, ".gpkg"))
+outdir_root   <- here::here("output_spatial_analysis", run_tag)
+dir.create(here::here("GridProcessing"), showWarnings = FALSE, recursive = TRUE)
+dir.create(outdir_root, showWarnings = FALSE, recursive = TRUE)
+```
+
+# Stage 1 - Raw grid with pressures (only runs if `params$run_pipeline = TRUE`)
+
+## Posidonia polygons and EU territory
+
+The Posidonia vector layer defines where the grid exists. Cells stay full 4 x 4 km cells in EPSG:3035;
+Posidonia cover is computed at 500 m and averaged up to 4 km. The EU EEZ/land polygons are kept
+(with their `ISO_TER1` code) because they are used later to assign each cell to a country.
+
+```{r stage1-posidonia, eval=params$run_pipeline}
+banner("STAGE 1: POSIDONIA AND EU TERRITORY")
+terraOptions(memfrac = 0.10, tempdir = here::here("terra_temp"))
+dir.create(here::here("terra_temp"), showWarnings = FALSE, recursive = TRUE)
+
+if (!file.exists(seagrass_file)) stop("Posidonia gdb not found:\n", seagrass_file)
+seagrass <- vect(seagrass_file, layer = seagrass_layer)
+cat("Features:", nrow(seagrass), "| Geometry:", geomtype(seagrass), "\n")
+seagrass <- project(seagrass, "EPSG:3035")
+seagrass <- makeValid(seagrass)
+
+# EU Mediterranean land + EEZ (polygons whose primary territory is an EU Med country)
+eez <- vect(eez_file)
+print(table(eez$POL_TYPE))
+eez_eu <- eez[eez$ISO_TER1 %in% eu_med_iso3, ]
+cat("EU polygons selected:", nrow(eez_eu), "of", nrow(eez), "\n")
+eez_eu <- project(eez_eu, "EPSG:3035")
+eez_eu <- makeValid(eez_eu)
+eez_eu <- crop(eez_eu, ext(seagrass))
+eu_territory <- aggregate(eez_eu)[, 0]
+
+n_before <- nrow(seagrass)
+seagrass <- makeValid(terra::intersect(seagrass, eu_territory))
+cat("Posidonia polygons before/after EU clip:", n_before, "/", nrow(seagrass), "\n")
+```
+
+## 500 m presence averaged to a 4 km grid
+
+```{r stage1-grid, eval=params$run_pipeline}
+e <- ext(seagrass)
+target_extent <- ext(floor(xmin(e) / 4000) * 4000, ceiling(xmax(e) / 4000) * 4000,
+                     floor(ymin(e) / 4000) * 4000, ceiling(ymax(e) / 4000) * 4000)
+fine_template <- rast(extent = target_extent, resolution = 500, crs = "EPSG:3035")
+cat("Fine cells:", format(ncell(fine_template), big.mark = ","), "\n")
+
+posidonia_fine <- rasterize(seagrass, fine_template, field = 1, background = 0)
+posidonia_4km  <- aggregate(posidonia_fine, fact = 8, fun = "mean")
+names(posidonia_4km) <- "posidonia_fraction"
+
+posidonia_percent <- values(posidonia_4km, mat = FALSE) * 100
+posidonia_threshold <- 1e-6   # in percent
+valid_cells <- which(!is.na(posidonia_percent) & posidonia_percent > posidonia_threshold)
+cat("Total 4-km cells:", format(length(posidonia_percent), big.mark = ","),
+    "| cells with Posidonia:", format(length(valid_cells), big.mark = ","), "\n")
+
+# Unique cell IDs, only for cells containing Posidonia -> polygons
+cell_id_raster <- rast(posidonia_4km)
+cell_id_raster[] <- NA
+cell_id_raster[valid_cells] <- valid_cells
+names(cell_id_raster) <- "cell_id"
+grid_4km_med <- as.polygons(cell_id_raster, dissolve = FALSE, na.rm = TRUE)
+grid_4km_med$posidonia_percent <- posidonia_percent[grid_4km_med$cell_id]
+
+banner("FILTERED POSIDONIA GRID")
+cat("Number of Posidonia cells:", nrow(grid_4km_med), "\n")
+print(summary(grid_4km_med$posidonia_percent))
+stopifnot(nrow(grid_4km_med) == length(valid_cells))
+
+rm(seagrass, target_extent, posidonia_4km, posidonia_fine, cell_id_raster,
+   posidonia_percent, valid_cells, eez, eu_territory)
+invisible(gc())
+```
+
+## Assign each cell to an EU country
+
+Each cell belongs to the country whose land/EEZ polygon contains its centroid (`ISO_TER1`); centroids
+that fall in no polygon use the nearest polygon. Cells on a maritime border therefore go to one country only.
+
+```{r stage1-country, eval=params$run_pipeline}
+cent <- centroids(grid_4km_med)
+hit  <- terra::extract(eez_eu[, "ISO_TER1"], cent)
+names(hit)[1] <- "row"
+hit  <- hit[!duplicated(hit$row), ]
+country <- hit$ISO_TER1[match(seq_len(nrow(grid_4km_med)), hit$row)]
+
+if (anyNA(country)) {
+  miss <- which(is.na(country))
+  nn <- as.data.frame(nearest(cent[miss], eez_eu))
+  country[miss] <- eez_eu$ISO_TER1[nn$to_id]
+  cat("Cells assigned by nearest polygon:", length(miss), "\n")
+}
+grid_4km_med$country <- country
+print(table(grid_4km_med$country, useNA = "ifany"))
+rm(cent, hit, eez_eu, country)
+```
+
+## Point pressures
+
+Each point is assigned to its nearest grid-cell centroid and counted if it lies within the influence radius.
+
+```{r stage1-point-fun, eval=params$run_pipeline}
+assign_pressure_to_grid <- function(grid, points, id_col, radius, prefix, grid_id_col = "cell_id") {
+  points_proj <- project(points, crs(grid))
+  ids <- as.data.frame(points_proj)[[id_col]]
+  keep_dup <- !duplicated(ids)
+  points_proj <- points_proj[keep_dup, ]
+  ids <- ids[keep_dup]
+
+  grid_centres <- centroids(grid)
+  nrst <- as.data.frame(nearest(points_proj, grid_centres))
+  cell_ids <- grid[[grid_id_col]][[1]][nrst$to_id]
+
+  keep <- nrst$distance <= radius & !is.na(cell_ids)
+  relationships <- data.frame(cell_id = cell_ids[keep], pressure_id = ids[keep])
+
+  count_col <- paste0(prefix, "_count")
+  counts <- relationships |>
+    dplyr::distinct(cell_id, pressure_id) |>
+    dplyr::count(cell_id, name = count_col)
+
+  count_vals <- rep(0L, nrow(grid))
+  count_vals[match(counts$cell_id, grid[[grid_id_col]][[1]])] <- counts[[count_col]]
+  grid[[count_col]] <- count_vals
+  grid[[paste0(prefix, "_presence")]] <- as.integer(count_vals > 0)
+  grid
+}
+
+banner("ASSIGNING POINT PRESSURES")
+point_pressures <- list(
+  wwt     = list(data = vect(wwt_file),         id = "uwwCode"),
+  desal   = list(data = vect(desal_file),       id = "ID"),
+  finfish = list(data = vect(finfish_file),     id = "SITE_ID"),
+  ports   = list(data = vect(ports_file),       id = "PORT_ID"),
+  river   = list(data = vect(rivermouth_file),  id = "HYRIV_ID")
+)
+for (p in names(point_pressures)) {
+  grid_4km_med <- assign_pressure_to_grid(grid_4km_med, point_pressures[[p]]$data,
+                                          id_col = point_pressures[[p]]$id,
+                                          radius = 5000, prefix = p)
+  cat(p, "complete.\n")
+}
+rm(point_pressures)
+```
+
+## Raster pressure (trawling)
+
+The trawling raster (~0.2 degree, ~20 km) is much coarser than the 4 km grid, so each cell lies inside one
+raster pixel; reading the raster at the cell centroid equals summing over the cell. This shortcut is only
+valid for rasters coarser than (or comparable to) the grid; for a finer raster use `rasterize` + `zonal`.
+
+```{r stage1-trawl, eval=params$run_pipeline}
+assign_raster_pressure_to_grid <- function(grid, raster_layer, prefix, stat_name = "hours") {
+  grid_centres <- centroids(project(grid, crs(raster_layer)))
+  vals <- terra::extract(raster_layer, grid_centres, ID = FALSE)[[1]]
+  vals[is.na(vals)] <- 0
+  grid[[paste0(prefix, "_", stat_name)]] <- vals
+  grid[[paste0(prefix, "_presence")]] <- as.integer(vals > 0)
+  grid
+}
+banner("ASSIGNING TRAWLING PRESSURE")
+grid_4km_med <- assign_raster_pressure_to_grid(grid_4km_med, rast(trawling_file), prefix = "trawl")
+cat("Trawling complete.\n")
+```
+
+## Polygon pressures (beaches, coastal construction)
+
+Each polygon is assigned to the cell with which it overlaps most; polygons without overlap fall back to the
+nearest cell within the radius.
+
+```{r stage1-polygons, eval=params$run_pipeline}
+assign_polygon_to_grid <- function(grid, polygons, id_col, radius, prefix, grid_id_col = "cell_id") {
+  if (!id_col %in% names(polygons))
+    stop(sprintf("id_col '%s' not found. Available: %s", id_col, paste(names(polygons), collapse = ", ")))
+  polygons_proj <- project(polygons, crs(grid))
+  ids_all <- as.data.frame(polygons_proj)[[id_col]]
+  keep_dup <- !duplicated(ids_all)
+  polygons_proj <- polygons_proj[keep_dup, ]
+  ids_all <- ids_all[keep_dup]
+  if (nrow(polygons_proj) == 0) stop("polygons has 0 rows after dedup - check id_col.")
+  areas_all <- expanse(polygons_proj)
+  assigned_cell <- rep(NA_integer_, length(ids_all))
+
+  # Step 1: direct overlaps (largest overlap wins)
+  inter <- terra::intersect(polygons_proj, grid[, grid_id_col])
+  if (nrow(inter) > 0) {
+    inter_df <- as.data.frame(inter)
+    inter_df$overlap_area <- expanse(inter)
+    inter_df$poly_id <- inter_df[[id_col]]
+    best <- inter_df |>
+      dplyr::group_by(poly_id) |>
+      dplyr::slice_max(overlap_area, n = 1, with_ties = FALSE) |>
+      dplyr::ungroup()
+    match_idx <- match(ids_all, best$poly_id)
+    has_overlap <- !is.na(match_idx)
+    assigned_cell[has_overlap] <- best[[grid_id_col]][match_idx[has_overlap]]
+  }
+
+  # Step 2: nearest-cell fallback
+  no_overlap <- is.na(assigned_cell)
+  if (any(no_overlap)) {
+    nrst <- as.data.frame(nearest(polygons_proj[no_overlap, ], centroids(grid)))
+    fallback_cell <- grid[[grid_id_col]][[1]][nrst$to_id]
+    within_radius <- nrst$distance <= radius
+    assigned_cell[which(no_overlap)[within_radius]] <- fallback_cell[within_radius]
+  }
+
+  # Step 3: aggregate
+  keep <- !is.na(assigned_cell)
+  agg <- data.frame(cell_id = assigned_cell[keep], poly_id = ids_all[keep], area = areas_all[keep]) |>
+    dplyr::distinct(cell_id, poly_id, .keep_all = TRUE) |>
+    dplyr::group_by(cell_id) |>
+    dplyr::summarise(count = dplyr::n(), total_area = sum(area), .groups = "drop")
+
+  count_vals <- rep(0L, nrow(grid)); area_vals <- rep(0, nrow(grid))
+  m <- match(agg$cell_id, grid[[grid_id_col]][[1]])
+  count_vals[m] <- agg$count
+  area_vals[m]  <- agg$total_area
+  grid[[paste0(prefix, "_count")]]   <- count_vals
+  grid[[paste0(prefix, "_area_m2")]] <- area_vals
+  grid[[paste0(prefix, "_presence")]] <- as.integer(count_vals > 0)
+  grid
+}
+
+banner("ASSIGNING POLYGON PRESSURES")
+grid_4km_med <- assign_polygon_to_grid(grid_4km_med, vect(beaches_file),
+                                       id_col = "OBJECTID", radius = 4500, prefix = "beach")
+cat("Beaches complete.\n")
+grid_4km_med <- assign_polygon_to_grid(grid_4km_med, vect(coastalconstruction_file),
+                                       id_col = "OBJECTID", radius = 4500, prefix = "construction")
+cat("Coastal construction complete.\n")
+```
+
+## Grid-to-grid pressure (anchoring)
+
+```{r stage1-anchoring, eval=params$run_pipeline}
+aggregate_grid_to_grid <- function(grid, source_grid, value_col, prefix, grid_id_col = "cell_id") {
+  if (!value_col %in% names(source_grid))
+    stop(sprintf("value_col '%s' not found. Available: %s", value_col, paste(names(source_grid), collapse = ", ")))
+  source_proj <- project(source_grid, crs(grid))
+  hits <- terra::extract(grid[, grid_id_col], centroids(source_proj))
+  rel <- data.frame(cell_id = hits[[grid_id_col]], value = as.data.frame(source_proj)[[value_col]])
+  rel <- rel[!is.na(rel$cell_id), ]
+  agg <- rel |>
+    dplyr::group_by(cell_id) |>
+    dplyr::summarise(total_value = sum(value, na.rm = TRUE), .groups = "drop")
+  sum_vals <- rep(0, nrow(grid))
+  sum_vals[match(agg$cell_id, grid[[grid_id_col]][[1]])] <- agg$total_value
+  grid[[paste0(prefix, "_", value_col)]] <- sum_vals
+  grid[[paste0(prefix, "_presence")]] <- as.integer(sum_vals > 0)
+  grid
+}
+banner("ASSIGNING ANCHORING PRESSURE")
+grid_4km_med <- aggregate_grid_to_grid(grid_4km_med, vect(anchoring_file),
+                                       value_col = "total_hour", prefix = "anchor")
+cat("Anchoring complete.\n")
+```
+
+## Save the intermediary raw grid
+
+This file contains everything that does **not** depend on the survey weights or on which pressures are
+excluded: Posidonia cover, the country, and the raw value and presence of all nine pressures.
+
+```{r stage1-save, eval=params$run_pipeline}
+banner("SAVING INTERMEDIARY RAW GRID")
+writeVector(grid_4km_med, raw_grid_file, overwrite = TRUE)
+cat("Saved:", raw_grid_file, "\n")
+rm(grid_4km_med); invisible(gc())
+```
+
+# Stage 2 - Survey weights and quick-win index
+
+Reads the intermediary grid. Fast, so this runs on every knit.
+
+```{r stage2-load}
+if (!file.exists(raw_grid_file))
+  stop("Raw grid not found. Knit once with run_pipeline = TRUE:\n", raw_grid_file)
+
+raw_grid <- vect(raw_grid_file)
+raw_df   <- as.data.frame(raw_grid)
+cat("Raw grid loaded:", nrow(raw_grid), "cells\n")
+
+needed <- c("posidonia_percent", "country",
+            pressure_registry$source_col[pressure_registry$key %in% pressure_keys],
+            paste0(pressure_keys, "_presence"))
+if (length(setdiff(needed, names(raw_df))) > 0)
+  stop("Raw grid is missing columns: ", paste(setdiff(needed, names(raw_df)), collapse = ", "))
+```
+
+## Survey weights
+
+* Impact weights: survey ecological-impact means, normalised to sum to 1 over the **included** pressures.
+* Feasibility weights: survey management-feasibility means rescaled to 0-1 (1 = easy to remove).
+* Missing feasibility (e.g. desalination) = `desal_feasibility`, or the mean of the other included pressures.
+
+```{r stage2-weights}
+survey <- read.csv(survey_weights_file)   # columns: pressure, impact_mean, feas_mean
+survey <- survey[match(pressure_keys, survey$pressure), ]
+if (anyNA(survey$pressure) || anyNA(survey$impact_mean))
+  stop("survey_weights.csv is missing a pressure or an impact mean.")
+if (any(!is.finite(survey$impact_mean)) || any(survey$impact_mean < 0) || sum(survey$impact_mean) <= 0)
+  stop("Invalid impact means: must be finite, non-negative and sum to > 0.")
+
+impact_weights <- setNames(survey$impact_mean / sum(survey$impact_mean), pressure_keys)
+
+feas_raw <- setNames(survey$feas_mean, pressure_keys)
+feasibility_weights <- switch(feasibility_scaling,
+  mean5       = feas_raw / 5,
+  minus1over4 = (feas_raw - 1) / 4,
+  squared     = (feas_raw / 5)^2,
+  stop("Unknown feasibility_scaling: ", feasibility_scaling))
+
+missing_feas <- is.na(feasibility_weights)
+if (any(missing_feas)) {
+  fallback <- if (is.na(desal_feasibility)) mean(feasibility_weights, na.rm = TRUE) else desal_feasibility
+  if (!is.finite(fallback)) stop("Cannot calculate feasibility fallback.")
+  feasibility_weights[missing_feas] <- fallback
+  cat("Feasibility missing for:", paste(pressure_keys[missing_feas], collapse = ", "),
+      "-> set to", round(fallback, 3), "\n")
+}
+print(round(data.frame(impact = impact_weights, feasibility = feasibility_weights), 3))
+```
+
+## Intensities, impact, addressable impact, ease and lead action
+
+Each pressure is scaled to 0-1 by its own maximum over the whole EU grid, so scores are comparable
+between countries.
+
+```{r stage2-index}
+banner("CALCULATING QUICK-WIN INDEX")
+normalize_pressure <- function(x) {
+  m <- max(x, na.rm = TRUE)
+  if (is.na(m) || m <= 0) return(rep(0, length(x)))
+  x / m
+}
+
+# Posidonia score (0-1)
+mx <- max(raw_df$posidonia_percent, na.rm = TRUE)
+posidonia_score <- if (is.finite(mx) && mx > 0) raw_df$posidonia_percent / mx else rep(0, nrow(raw_df))
+posidonia_score[is.na(posidonia_score)] <- 0
+
+# Intensity matrix (included pressures only)
+src <- setNames(pressure_registry$source_col, pressure_registry$key)
+intensity_matrix <- sapply(pressure_keys, function(p) normalize_pressure(raw_df[[src[[p]]]]))
+intensity_matrix <- matrix(intensity_matrix, nrow = nrow(raw_df), dimnames = list(NULL, pressure_keys))
+intensity_matrix[is.na(intensity_matrix)] <- 0
+
+# impact_i = Posidonia score x intensity_i x impact weight_i
+impact_matrix <- sweep(intensity_matrix, 2, impact_weights[pressure_keys], "*") * posidonia_score
+ecological_impact <- rowSums(impact_matrix)
+
+# recoverable_i = impact_i x feasibility_i
+recoverable_matrix <- sweep(impact_matrix, 2, feasibility_weights[pressure_keys], "*")
+addressable_impact <- rowSums(recoverable_matrix)
+
+ease <- ifelse(ecological_impact > 0, addressable_impact / ecological_impact, NA_real_)
+has_gain <- addressable_impact > 0
+lead_index <- max.col(recoverable_matrix, ties.method = "first")
+lead_action <- ifelse(has_gain, pressure_keys[lead_index], NA_character_)
+lead_share <- ifelse(has_gain,
+                     recoverable_matrix[cbind(seq_len(nrow(recoverable_matrix)), lead_index)] / addressable_impact,
+                     NA_real_)
+
+# Write scores to the grid (column names are used by the analysis below)
+grid_scored <- raw_grid
+grid_scored$posidonia_score               <- posidonia_score
+grid_scored$unique_pressure_types         <- rowSums(as.matrix(raw_df[, paste0(pressure_keys, "_presence"), drop = FALSE]), na.rm = TRUE)
+grid_scored$pressure_impact_score         <- as.vector(intensity_matrix %*% impact_weights[pressure_keys])
+grid_scored$ecological_impact_score       <- ecological_impact          # axis 1 of the bivariate map
+grid_scored$management_opportunity_score  <- ease                       # axis 2 (NA if no impact)
+grid_scored$conservation_priority_score   <- addressable_impact         # quick-win score
+grid_scored$lead_action                   <- lead_action
+grid_scored$lead_action_share             <- lead_share
+for (p in pressure_keys) grid_scored[[paste0("recoverable_", p)]] <- recoverable_matrix[, p]
+
+writeVector(grid_scored, scored_file, overwrite = TRUE)
+cat("Scored grid saved:", scored_file, "\n")
+```
+
+## Grid summary
+
+```{r stage2-summary}
+banner("FINAL GRID SUMMARY")
+cat("Number of cells:", nrow(grid_scored), "| pressures included:", length(pressure_keys), "\n")
+cat("\nPosidonia coverage (%):\n");        print(summary(grid_scored$posidonia_percent))
+cat("\nUnique pressure types (included):\n"); print(summary(grid_scored$unique_pressure_types))
+cat("\nEcological impact score:\n");       print(summary(grid_scored$ecological_impact_score))
+cat("\nEase (management opportunity):\n"); print(summary(grid_scored$management_opportunity_score))
+cat("\nAddressable impact (priority):\n"); print(summary(grid_scored$conservation_priority_score))
+
+pr <- grid_scored$conservation_priority_score
+top5 <- pr >= quantile(pr, 0.95, na.rm = TRUE)
+cat("\nLead action, cells in the top 5% of addressable impact:\n")
+print(sort(table(grid_scored$lead_action[top5]), decreasing = TRUE))
+cat("\nSpearman correlation impact vs ease:",
+    round(cor(grid_scored$ecological_impact_score, grid_scored$management_opportunity_score,
+              method = "spearman", use = "complete.obs"), 3), "\n")
+ord <- sort(pr, decreasing = TRUE)
+cat("Share of total addressable impact held by top 1% of cells:",
+    round(100 * sum(ord[seq_len(ceiling(0.01 * length(ord)))]) / sum(ord), 1), "%\n")
+```
+
+```{r stage2-country-table, results='asis'}
+ct <- as.data.frame(grid_scored) |>
+  dplyr::group_by(country) |>
+  dplyr::summarise(cells = dplyr::n(),
+                   posidonia_km2 = sum(posidonia_percent / 100 * 16),
+                   mean_quickwin = mean(conservation_priority_score),
+                   share_of_EU_quickwin = sum(conservation_priority_score) / sum(pr),
+                   .groups = "drop") |>
+  dplyr::arrange(dplyr::desc(cells))
+ct$country_name <- country_names[ct$country]
+fmt_tbl(ct[, c("country", "country_name", "cells", "posidonia_km2", "mean_quickwin", "share_of_EU_quickwin")],
+        caption = "Cells and quick-win score per country.")
+```
+
+# Analysis framework
+
+The same two functions are used for the EU as a whole and for each country:
+
+* `run_spatial_analysis()` - statistics, delineation and exports for a set of cells;
+* `make_figures()` - all maps and plots (returned as a list and saved as PNG).
+
+In the country runs only the cells of that country are used. This means that neighbourhoods
+(queen contiguity, Gi\*, moving windows) stop at national borders, ranks and percentile classes are
+computed **within** the country, the Gi\* FDR correction is applied within the country, and the
+delineation thresholds (top quartile of the window statistics) are relative to the country. A
+country's priority areas therefore show where, *within that country*, quick wins are concentrated; the
+EU-level analysis shows where they are concentrated in the whole Mediterranean. Pressure intensities
+remain normalised on the whole EU grid, so absolute scores are comparable between countries.
+
+## Analysis function
+
+```{r analysis-function}
+run_spatial_analysis <- function(grid, pressure_keys, outdir, scope_label = "EU", verbose = TRUE) {
+  say <- function(...) if (verbose) cat(...)
+  dir.create(outdir, showWarnings = FALSE, recursive = TRUE)
+  spatial_grid <- grid
+  n <- nrow(spatial_grid)
+  if (is.lonlat(spatial_grid)) stop("Grid must use a projected CRS (metres).")
+
+  recov <- as.matrix(as.data.frame(spatial_grid)[, paste0("recoverable_", pressure_keys), drop = FALSE])
+  storage.mode(recov) <- "numeric"
+  recov[!is.finite(recov)] <- 0
+  colnames(recov) <- pressure_keys
+
+  priority <- spatial_grid$conservation_priority_score
+  if (any(!is.finite(priority))) stop("Non-finite conservation priority scores.")
+  say("Scope:", scope_label, "| cells:", n, "| cells with priority > 0:", sum(priority > 0), "\n")
+
+  priority_rank  <- rank(priority) / n
+  analysis_value <- if (gi_on == "rank") priority_rank else priority
+
+  coords <- crds(centroids(spatial_grid))
+  lonlat <- crds(project(centroids(spatial_grid), "EPSG:4326"))
+  cell_area_km2 <- expanse(spatial_grid, unit = "km")
+  pos_km2 <- cell_area_km2 * spatial_grid$posidonia_percent / 100
+
+  # ---- Queen contiguity ----
+  queen_nb <- dnearneigh(coords, d1 = 0, d2 = 4000 * sqrt(2) + 1,
+                         row.names = as.character(seq_len(n)), longlat = FALSE)
+  say("Isolated cells:", sum(card(queen_nb) == 0), "of", n,
+      "| mean neighbours:", round(mean(card(queen_nb)), 2), "\n")
+  queen_listw <- nb2listw(queen_nb, style = "W", zero.policy = TRUE)
+
+  # ---- Global Moran's I ----
+  safe_moran <- function(x, nsim) tryCatch(
+    moran.mc(x, queen_listw, nsim = nsim, alternative = "greater", zero.policy = TRUE),
+    error = function(e) NULL)
+  m_main <- safe_moran(analysis_value, moran_nsim)
+  m_raw  <- safe_moran(priority, 999)
+  mI <- function(m) if (is.null(m)) c(NA_real_, NA_real_) else c(as.numeric(m$statistic), m$p.value)
+  moran_tbl <- data.frame(
+    scope = scope_label,
+    variable = c(gi_on, "raw"),
+    observed_I = c(mI(m_main)[1], mI(m_raw)[1]),
+    permutation_p = c(mI(m_main)[2], mI(m_raw)[2]),
+    permutations = c(moran_nsim, 999)
+  )
+  write.csv(moran_tbl, file.path(outdir, "global_morans_I.csv"), row.names = FALSE)
+  say("Moran's I (", gi_on, "): ", round(moran_tbl$observed_I[1], 4),
+      " p = ", moran_tbl$permutation_p[1], "\n", sep = "")
+
+  # ---- Getis-Ord Gi* (FDR-adjusted within this scope) ----
+  gi_nb <- dnearneigh(coords, d1 = 0, d2 = gi_distance_km * 1000,
+                    row.names = as.character(seq_len(n)), longlat = FALSE)
+  gi_listw <- nb2listw(include.self(gi_nb), style = "W", zero.policy = TRUE)
+  run_gi <- function(x) {
+    z <- as.numeric(localG(x, gi_listw, zero.policy = TRUE))
+    z[!is.finite(z)] <- 0
+    p <- p.adjust(pnorm(z, lower.tail = FALSE), method = "BH")
+    list(z = z, p_adj = p, hot = z > 0 & p < 0.05)
+  }
+  gi <- run_gi(analysis_value)
+  spatial_grid$gi_star_z     <- gi$z
+  spatial_grid$gi_star_p_adj <- gi$p_adj
+  spatial_grid$gi_hotspot    <- gi$hot
+  spatial_grid$gi_hotspot_class <- ifelse(gi$z > 0 & gi$p_adj < 0.01, "99%",
+                                   ifelse(gi$z > 0 & gi$p_adj < 0.05, "95%", "Not significant"))
+  if (verbose) print(table(spatial_grid$gi_hotspot_class))
+
+  # ---- Moving windows ----
+  high_threshold <- as.numeric(quantile(priority[priority > 0], 0.90))
+  high_cell <- priority >= high_threshold & priority > 0
+  for (s in window_scales) {
+    w <- include.self(dnearneigh(coords, d1 = 0, d2 = s * 1000,
+                                 row.names = as.character(seq_len(n)), longlat = FALSE))
+    spatial_grid[[paste0("window_mean_", s, "km")]]         <- vapply(w, function(i) mean(analysis_value[i]), 0)
+    spatial_grid[[paste0("high_priority_prop_", s, "km")]]  <- vapply(w, function(i) mean(high_cell[i]), 0)
+    spatial_grid[[paste0("posidonia_area_", s, "km")]]      <- vapply(w, function(i) sum(pos_km2[i]), 0)
+    spatial_grid[[paste0("n_cells_", s, "km")]]             <- lengths(w)
+  }
+
+  # ---- Delineate priority areas ----
+  win_att  <- as.data.frame(spatial_grid)
+  win_mean <- win_att[[paste0("window_mean_", delineation_km, "km")]]
+  win_prop <- win_att[[paste0("high_priority_prop_", delineation_km, "km")]]
+  mean_threshold <- as.numeric(quantile(win_mean[win_mean > 0], 0.75))
+  prop_threshold <- as.numeric(quantile(win_prop[win_prop > 0], 0.75))
+  candidate <- win_mean >= mean_threshold & win_prop >= prop_threshold
+  candidate[is.na(candidate)] <- FALSE
+  say("Qualifying cells:", sum(candidate), "\n")
+
+  area_id <- rep(NA_integer_, n)
+  next_id <- 0L
+  for (i in which(candidate)) {
+    if (!is.na(area_id[i])) next
+    next_id <- next_id + 1L
+    queue <- i; area_id[i] <- next_id; head <- 1L
+    while (head <= length(queue)) {
+      nb <- queen_nb[[queue[head]]]
+      new <- nb[candidate[nb] & is.na(area_id[nb])]
+      if (length(new) > 0) { area_id[new] <- next_id; queue <- c(queue, new) }
+      head <- head + 1L
+    }
+  }
+  sizes <- table(area_id)
+  keep_ids <- as.integer(names(sizes)[sizes >= min_area_cells])
+  say("Clusters found:", length(sizes), "| kept (>=", min_area_cells, "cells):", length(keep_ids), "\n")
+  area_id[!(area_id %in% keep_ids)] <- NA_integer_
+  if (any(!is.na(area_id))) {
+    mean_by_area <- tapply(priority[!is.na(area_id)], area_id[!is.na(area_id)], mean)
+    ranked_old_ids <- as.integer(names(sort(mean_by_area, decreasing = TRUE)))
+    area_id <- match(area_id, ranked_old_ids)
+  }
+  spatial_grid$priority_area_id <- area_id
+  area_ids <- sort(unique(area_id[!is.na(area_id)]))
+
+  # ---- Summaries ----
+  att <- as.data.frame(spatial_grid)
+  area_summary <- NULL; pressure_shares <- NULL
+  if (length(area_ids) > 0) {
+    area_summary <- do.call(rbind, lapply(area_ids, function(id) {
+      ix <- which(area_id == id)
+      rc <- colSums(recov[ix, , drop = FALSE])
+      data.frame(
+        scope = scope_label, priority_area_id = id, n_cells = length(ix),
+        area_km2 = sum(cell_area_km2[ix]), total_posidonia_km2 = sum(pos_km2[ix]),
+        mean_addressable_impact = mean(priority[ix]), total_addressable_impact = sum(priority[ix]),
+        mean_ecological_impact = mean(att$ecological_impact_score[ix]),
+        mean_ease = mean(att$management_opportunity_score[ix], na.rm = TRUE),
+        lead_action = names(which.max(rc)), lead_action_share = max(rc) / sum(rc),
+        mean_pressure_types = mean(att$unique_pressure_types[ix]),
+        mean_gi_z = mean(gi$z[ix]),
+        countries = paste(sort(unique(att$country[ix])), collapse = "/"),
+        lon = mean(lonlat[ix, 1]), lat = mean(lonlat[ix, 2])
+      )
+    }))
+    pressure_shares <- do.call(rbind, lapply(area_ids, function(id) {
+      rc <- colSums(recov[which(area_id == id), , drop = FALSE])
+      data.frame(scope = scope_label, priority_area_id = id, pressure = pressure_keys,
+                 share = as.numeric(rc / sum(rc)))
+    }))
+    write.csv(area_summary,    file.path(outdir, "priority_area_summary.csv"), row.names = FALSE)
+    write.csv(pressure_shares, file.path(outdir, "priority_area_pressure_shares.csv"), row.names = FALSE)
+  } else say("No priority areas met all delineation criteria.\n")
+
+  # ---- Bivariate classes (x = ease, y = impact) ----
+  impact_vec <- att$ecological_impact_score
+  ease_vec   <- att$management_opportunity_score
+  classifiable <- is.finite(impact_vec) & is.finite(ease_vec) & impact_vec > 0
+  bivar_class <- rep(NA_character_, n)
+  ease_breaks <- impact_breaks <- rep(NA_real_, 4)
+  if (sum(classifiable) >= 10) {
+    bdf <- data.frame(ease = ease_vec[classifiable], impact = impact_vec[classifiable])
+    bdf <- tryCatch(bi_class(bdf, x = ease, y = impact, style = bi_style, dim = 3),
+                    error = function(e) NULL)
+    if (!is.null(bdf)) {
+      bivar_class[classifiable] <- as.character(bdf$bi_class)
+      ease_breaks   <- quantile(ease_vec[classifiable],   c(0, 1/3, 2/3, 1))
+      impact_breaks <- quantile(impact_vec[classifiable], c(0, 1/3, 2/3, 1))
+    } else say("Bivariate classes could not be computed (non-unique breaks).\n")
+  }
+  spatial_grid$bivar_class <- bivar_class
+  spatial_grid$quick_win   <- as.integer(bivar_class %in% "3-3")
+
+  # ---- Percentile classes for mapping ----
+  class_labels <- c("No pressure", "Lowest 50%", "50-75%", "75-90%", "90-95%", "95-99%", "Top 1%")
+  qs <- quantile(priority[priority > 0], c(0.50, 0.75, 0.90, 0.95, 0.99))
+  cid <- ifelse(priority <= 0, 1L, 2L + findInterval(priority, qs, left.open = TRUE))
+  spatial_grid$priority_class_id <- as.integer(cid)
+  spatial_grid$priority_class    <- class_labels[cid]
+
+  # ---- Exports ----
+  writeVector(spatial_grid, file.path(outdir, "conservation_analysis.gpkg"), overwrite = TRUE)
+  priority_areas <- NULL
+  if (length(area_ids) > 0) {
+    area_cells <- spatial_grid[!is.na(spatial_grid$priority_area_id), ]
+    writeVector(area_cells, file.path(outdir, "priority_area_cells.gpkg"), overwrite = TRUE)
+    priority_areas <- aggregate(area_cells, by = "priority_area_id", dissolve = TRUE)
+    writeVector(priority_areas, file.path(outdir, "delineated_priority_areas.gpkg"), overwrite = TRUE)
+  }
+  say("Analysis exported to:", outdir, "\n")
+
+  list(spatial_grid = spatial_grid, priority = priority, n = n, att = att,
+       area_id = area_id, area_summary = area_summary, pressure_shares = pressure_shares,
+       priority_areas = priority_areas, class_labels = class_labels,
+       ease_vec = ease_vec, impact_vec = impact_vec, classifiable = classifiable,
+       ease_breaks = ease_breaks, impact_breaks = impact_breaks,
+       pressure_keys = pressure_keys, outdir = outdir, moran = moran_tbl,
+       n_hot = sum(gi$hot), scope_label = scope_label)
+}
+```
+
+## Figure function
+
+```{r figure-function}
+sea_col <- "#dce8ed"
+med_land <- st_transform(ne_countries(scale = "medium", returnclass = "sf"), 3035)
+
+cities_sf <- NULL
+if (show_cities) {
+  cities_sf <- tryCatch({
+    dir.create(here::here("naturalearth"), showWarnings = FALSE)
+    x <- rnaturalearth::ne_download(scale = 10, type = "populated_places",
+                                    category = "cultural", returnclass = "sf",
+                                    destdir = here::here("naturalearth"), load = TRUE)
+    st_transform(x[, c("NAME", "POP_MAX")], 3035)
+  }, error = function(e) { message("Cities not available: ", e$message); NULL })
+}
+
+# dots + labels for the largest cities inside a map extent
+city_layers <- function(extent) {
+  if (is.null(cities_sf)) return(NULL)
+  lims <- suppressWarnings(as.numeric(c(extent$xlim, extent$ylim)))
+  if (length(lims) != 4 || anyNA(lims)) {
+    message("city_layers: invalid extent -> ", paste(lims, collapse = " "),
+            " (scope: ", tryCatch(get("scope_name", envir = parent.frame(2)), error = function(e) "?"), ")")
+    return(NULL)
+  }
+  bb <- sf::st_as_sfc(sf::st_bbox(c(xmin = lims[1], ymin = lims[3],
+                                    xmax = lims[2], ymax = lims[4]),
+                                  crs = sf::st_crs(3035)))
+  inside <- cities_sf[lengths(sf::st_intersects(cities_sf, bb)) > 0, ]
+  if (nrow(inside) == 0) return(NULL)
+  inside <- inside[order(-inside$POP_MAX), ]
+  inside <- head(inside, if (diff(extent$xlim) > 2.5e6) n_cities_eu else n_cities_country)
+  list(geom_sf(data = inside, shape = 21, fill = "white", colour = "black",
+               size = 1.3, stroke = 0.4),
+       geom_sf_text(data = inside, aes(label = NAME), size = 2.6, fontface = "bold",
+                    nudge_y = 0.012 * diff(extent$ylim), check_overlap = TRUE))
+}
+
+eu_extent <- list(xlim = c(3000000, 6600000), ylim = c(1300000, 2700000))
+zoom_extents <- list(
+  western_med = list(xlim = c(3200000, 4600000), ylim = c(1600000, 2600000)),
+  central_med = list(xlim = c(4200000, 5200000), ylim = c(1400000, 2600000)),
+  eastern_med = list(xlim = c(5000000, 6600000), ylim = c(1300000, 2300000))
+)
+# map extent of a set of cells (used for the country maps)
+scope_extent <- function(v, pad = 0.10) {
+  e <- as.vector(ext(v)); dx <- e[2] - e[1]; dy <- e[4] - e[3]
+  p <- max(dx, dy, 60000) * pad
+  list(xlim = c(e[1] - p, e[2] + p), ylim = c(e[3] - p, e[4] + p))
+}
+
+hot_pal <- c("Not significant" = "#cfcfcf", "95%" = "#fdae61", "99%" = "#d7191c")
+fig_height <- function(ext, width) min(12, width * diff(ext$ylim) / diff(ext$xlim) + 1.4)
+pressure_fig_dims <- function(extent, width, n_keys, ncol = 3) {
+  c(width, ceiling(n_keys / ncol) * fig_height(extent, width / ncol))
+}
+vect_to_sf <- function(v) st_as_sf(as.data.frame(v, geom = "WKT"), wkt = "geometry", crs = st_crs(3035))
+bivar_legend <- bi_legend(pal = bi_pal, dim = 3, xlab = "Ease of management",
+                          ylab = "Ecological impact", size = 8)
+
+make_figures <- function(res, extent, note = "", width = 14, zooms = NULL) {
+  spatial_grid <- res$spatial_grid
+  priority <- res$priority; n <- res$n
+  class_labels <- res$class_labels; outdir <- res$outdir
+  keys <- res$pressure_keys
+  area_summary <- res$area_summary; pressure_shares <- res$pressure_shares
+  priority_areas <- res$priority_areas
+  scope <- res$scope_label
+  scope_name <- if (scope %in% names(country_names)) paste0(country_names[[scope]], " (", scope, ")") else "EU Mediterranean"
+  ttl <- function(x) paste0(x, " - ", scope_name)
+
+  grid_caption <- paste0("4 x 4 km cells, ", scope_name, ". Blank coast = outside the analysed grid.")
+  class_pal <- c("#d9d9d9", viridisLite::magma(6, begin = 0.15, end = 0.92, direction = -1))
+  names(class_pal) <- class_labels
+
+  base_map <- function() {
+    ggplot() +
+      annotate("rect", xmin = -Inf, xmax = Inf, ymin = -Inf, ymax = Inf, fill = sea_col) +
+      geom_sf(data = med_land, fill = "#e8e6df", colour = "#a5a49d", linewidth = 0.25) +
+      geom_spatvector(data = spatial_grid, fill = "#cfcfcf", colour = NA)
+  }
+  map_finish <- function(p, extent, title, subtitle = NULL, caption = NULL) {
+    p + city_layers(extent) + coord_sf(crs = st_crs(3035), xlim = extent$xlim, ylim = extent$ylim, expand = FALSE) +
+      labs(title = title, subtitle = subtitle, caption = caption) +
+      theme_minimal() +
+      theme(panel.background = element_rect(fill = sea_col, colour = NA),
+            panel.grid = element_blank(), axis.title = element_blank(),
+            axis.text = element_blank(), axis.ticks = element_blank(),
+            plot.title = element_text(size = 14, face = "bold"), legend.position = "right")
+  }
+  save_both <- function(p, name, w, h, dir = outdir) {
+    ggsave(file.path(dir, paste0(name, ".png")), p, width = w, height = h, dpi = 300)
+    ggsave(file.path(dir, paste0(name, ".pdf")), p, width = w, height = h,
+           device = grDevices::cairo_pdf)
+  }
+  save_map <- function(p, name, extent, width) {
+    save_both(p, name, width, fig_height(extent, width))
+  }
+
+  map_priority <- function(extent, edge = 0.05) {
+    d <- spatial_grid[order(spatial_grid$priority_class_id), ]
+    p <- base_map() +
+      geom_spatvector(data = d, aes(fill = factor(priority_class, levels = class_labels),
+                                    colour = factor(priority_class, levels = class_labels)),
+                      linewidth = edge) +
+      scale_fill_manual(values = class_pal, drop = FALSE, name = "Quick-win score\n(percentile class)") +
+      scale_colour_manual(values = class_pal, guide = "none")
+    map_finish(p, extent, ttl("Quick-win score: addressable Posidonia impact"),
+               paste0("Sum of recoverable impact (impact x feasibility) across ", length(keys),
+                      " pressures", note), grid_caption)
+  }
+  map_bivariate <- function(extent, edge = 0.05) {
+    d <- spatial_grid[!is.na(spatial_grid$bivar_class), ]
+    if (nrow(d) == 0) return(NULL)
+    p <- base_map() +
+      geom_spatvector(data = d, aes(fill = bivar_class, colour = bivar_class),
+                      linewidth = edge, show.legend = FALSE) +
+      bi_scale_fill(pal = bi_pal, dim = 3) + bi_scale_color(pal = bi_pal, dim = 3)
+    p <- map_finish(p, extent, ttl("Ecological impact vs ease of management"),
+                    paste0("Top-right = high impact and easy to manage (quick wins)", note),
+                    paste("Terciles of cells with impact > 0.", grid_caption))
+    p + inset_element(bivar_legend, left = 0.02, bottom = 0.02, right = 0.24, top = 0.32)
+  }
+  map_lead_action <- function(extent, edge = 0.05) {
+    cut_val <- quantile(priority, 1 - lead_top_pct)
+    d <- spatial_grid[priority >= cut_val & !is.na(spatial_grid$lead_action), ]
+    if (nrow(d) == 0) return(NULL)
+    p <- base_map() +
+      geom_spatvector(data = d, aes(fill = lead_action, colour = lead_action), linewidth = edge) +
+      scale_fill_manual(values = pressure_cols, labels = pressure_labels, name = "Lead action") +
+      scale_colour_manual(values = pressure_cols, guide = "none")
+    map_finish(p, extent, ttl("What to tackle first"),
+               paste0("Pressure giving the most recoverable impact, top ", lead_top_pct * 100,
+                      "% of cells", note), grid_caption)
+  }
+  map_hotspots <- function(extent, edge = 0.05) {
+  d <- spatial_grid[order(spatial_grid$gi_star_z), ]
+  p <- base_map() +
+    geom_spatvector(data = d, aes(fill = gi_star_z), colour = NA) +
+    geom_spatvector(data = d[d$gi_hotspot, ], fill = NA, colour = "black", linewidth = 0.4) +
+    scale_fill_gradient2(low = "#2c7bb6", mid = "#f0f0f0", high = "#d7191c",
+                         midpoint = 0, limits = c(-4, 6), oob = scales::squish,
+                         name = "Gi* z\n(outlined = FDR\nsignificant)")
+  map_finish(p, extent, ttl("Quick-win hotspots (Getis-Ord Gi*)"),
+             paste0("Computed on the ", gi_on, " score; ", gi_distance_km, " km band", note),
+             grid_caption)
+  }
+  map_priority_areas <- function(extent, edge = 0.3) {
+    if (is.null(priority_areas)) return(NULL)
+    area_cells <- spatial_grid[!is.na(spatial_grid$priority_area_id), ]
+    area_labels <- suppressWarnings(st_point_on_surface(vect_to_sf(priority_areas)))
+    p <- base_map() +
+      geom_spatvector(data = area_cells, aes(fill = lead_action, colour = lead_action), linewidth = edge) +
+      geom_spatvector(data = priority_areas, fill = NA, colour = "black", linewidth = 0.5) +
+      geom_sf_text(data = area_labels, aes(label = priority_area_id), fontface = "bold",
+                   size = 4, nudge_y = 0.03 * diff(extent$ylim)) +
+      scale_fill_manual(values = pressure_cols, labels = pressure_labels, name = "Lead action") +
+      scale_colour_manual(values = pressure_cols, guide = "none")
+    map_finish(p, extent, ttl("Priority areas for quick-win conservation"),
+               paste0("Numbered by rank (1 = highest mean quick-win score); min. ",
+                      min_area_cells, " cells", note), grid_caption)
+  }
+
+  # ---- NEW 1: one map per pressure (raw value per cell, own colour scale and unit) ----
+  map_pressures <- function(extent, edge = 0.05, ncol = 3) {
+    src <- setNames(pressure_registry$source_col, pressure_registry$key)
+    att <- res$att
+    panels <- lapply(keys, function(k) {
+      v    <- att[[src[[k]]]]
+      pos  <- which(!is.na(v) & v > 0)
+      unit <- if (grepl("count", src[[k]])) "Count" else
+              if (grepl("hour", src[[k]]))  "Hours" else "m\u00B2"
+      p <- base_map()
+      if (length(pos) > 0) {
+        d <- spatial_grid[pos, ]
+        d$value <- v[pos]
+        low <- grDevices::colorRampPalette(c("#ffffff", pressure_cols[[k]]))(5)[2]
+        p <- p +
+          geom_spatvector(data = d, aes(fill = value, colour = value), linewidth = edge) +
+          scale_fill_gradient(low = low, high = pressure_cols[[k]], trans = "sqrt", name = unit,
+                              labels = scales::label_number(scale_cut = scales::cut_short_scale())) +
+          scale_colour_gradient(low = low, high = pressure_cols[[k]], trans = "sqrt", guide = "none")
+      }
+      map_finish(p, extent, paste0(pressure_labels[[k]], if (length(pos) == 0) " (none)" else "")) +
+        theme(legend.position = "bottom", legend.key.width = unit(1, "cm"),
+              plot.title = element_text(size = 11, face = "bold"))
+    })
+    out <- wrap_plots(panels, ncol = ncol) +
+      plot_annotation(title = ttl("Raw pressure per 4 x 4 km cell"),
+                      subtitle = paste0("Count, hours or m\u00B2 per cell (sqrt colour scale per panel)", note),
+                      theme = theme(plot.title = element_text(size = 14, face = "bold")))
+    attr(out, "panels") <- setNames(panels, keys)
+    out
+  }
+
+  # ---- NEW 2: number of distinct pressure types per cell ----
+  map_unique_pressures <- function(extent, edge = 0.05) {
+    lv  <- 0:length(keys)
+    pal <- setNames(c("#d9d9d9", viridisLite::viridis(length(keys), direction = -1)), lv)
+    d <- spatial_grid[order(spatial_grid$unique_pressure_types), ]
+    p <- base_map() +
+      geom_spatvector(data = d, aes(fill = factor(unique_pressure_types, levels = lv),
+                                    colour = factor(unique_pressure_types, levels = lv)),
+                      linewidth = edge) +
+      scale_fill_manual(values = pal, drop = FALSE, name = "Pressure types\nper cell") +
+      scale_colour_manual(values = pal, guide = "none")
+    map_finish(p, extent, ttl("Number of different pressures per cell"),
+               paste0("Out of ", length(keys), " included pressures", note), grid_caption)
+  }
+
+  # ---- NEW 3: lead action for ALL cells with a quick-win score > 0 ----
+  map_lead_action_all <- function(extent, edge = 0.05) {
+    d <- spatial_grid[!is.na(spatial_grid$lead_action), ]
+    if (nrow(d) == 0) return(NULL)
+    p <- base_map() +
+      geom_spatvector(data = d, aes(fill = lead_action, colour = lead_action), linewidth = edge) +
+      scale_fill_manual(values = pressure_cols, labels = pressure_labels, name = "Lead action") +
+      scale_colour_manual(values = pressure_cols, guide = "none")
+    map_finish(p, extent, ttl("What to tackle first (all cells)"),
+               paste0("Pressure giving the most recoverable impact, every cell with a score > 0", note),
+               grid_caption)
+  }  
+  
+  # =====================================================================
+  # APPLIED MANAGEMENT MAPS
+  # =====================================================================
+  has_ease <- !is.na(spatial_grid$management_opportunity_score) &
+              !is.na(spatial_grid$ecological_impact_score) &
+              spatial_grid$ecological_impact_score > 0
+  ok_idx <- which(has_ease)
+
+  # ---- A. Ecological impact | Feasibility (two panels) ----
+  map_impact_feasibility <- function(extent, edge = 0.05) {
+    if (length(ok_idx) < 10) return(NULL)
+    d <- spatial_grid[ok_idx, ]
+    d$imp  <- spatial_grid$ecological_impact_score[ok_idx]
+    d$feas <- spatial_grid$management_opportunity_score[ok_idx]
+    imp_lim <- c(0, as.numeric(quantile(d$imp, 0.99)))
+
+    p_imp <- base_map() +
+      geom_spatvector(data = d[order(d$imp), ], aes(fill = imp, colour = imp), linewidth = edge) +
+      scale_fill_viridis_c(option = "magma", direction = -1, limits = imp_lim,
+                           oob = scales::squish, name = "Impact\n(capped at p99)") +
+      scale_colour_viridis_c(option = "magma", direction = -1, limits = imp_lim,
+                             oob = scales::squish, guide = "none")
+    p_imp <- map_finish(p_imp, extent, "Total ecological impact",
+                        "Posidonia score x pressure intensity x impact weight, summed") +
+      theme(legend.position = "bottom", legend.key.width = unit(1.2, "cm"),
+            plot.title = element_text(size = 12, face = "bold"))
+
+    p_feas <- base_map() +
+      geom_spatvector(data = d[order(d$feas), ], aes(fill = feas, colour = feas), linewidth = edge) +
+      scale_fill_distiller(palette = "RdYlGn", direction = 1, name = "Feasibility\n(0 = hard, 1 = easy)") +
+      scale_colour_distiller(palette = "RdYlGn", direction = 1, guide = "none")
+    p_feas <- map_finish(p_feas, extent, "Feasibility of management",
+                         "Impact-weighted feasibility of the pressures present in the cell") +
+      theme(legend.position = "bottom", legend.key.width = unit(1.2, "cm"),
+            plot.title = element_text(size = 12, face = "bold"))
+
+    wrap_plots(list(p_imp, p_feas), ncol = 2) +
+      plot_annotation(title = ttl("Impact and feasibility, side by side"),
+                      subtitle = paste0("Cells with ecological impact > 0", note, ". ", grid_caption),
+                      theme = theme(plot.title = element_text(size = 14, face = "bold")))
+  }
+
+  # ---- B. Most feasible vs least feasible high-impact sites (two panels) ----
+  map_site_types <- function(extent, edge = 0.05) {
+    if (length(ok_idx) < 10) return(NULL)
+    imp <- spatial_grid$ecological_impact_score[ok_idx]
+    eas <- spatial_grid$management_opportunity_score[ok_idx]
+    hi  <- imp >= quantile(imp, hi_impact_q)
+    if (sum(hi) < 10) return(NULL)
+    easy <- hi & eas >= quantile(eas[hi], 1 - site_pct)
+    hard <- hi & eas <= quantile(eas[hi], site_pct)
+    tot_pr <- sum(priority)
+
+    panel <- function(sel, col, title, what) {
+      d <- spatial_grid[ok_idx[sel], ]
+      p <- base_map() +
+        geom_spatvector(data = d, fill = col, colour = col, linewidth = edge)
+      map_finish(p, extent, title,
+                 sprintf("%d cells (%s)", sum(sel), what)) +
+        theme(plot.title = element_text(size = 12, face = "bold"))
+    }
+    p1 <- panel(easy, "#1a9641", "Quick wins: high impact, most feasible",
+                sprintf("%.0f%% of the scope's addressable impact",
+                        100 * sum(priority[ok_idx[easy]]) / tot_pr))
+    p2 <- panel(hard, "#c0392b", "High impact, least feasible",
+                sprintf("%.0f%% of the scope's addressable impact; long-term / structural solutions",
+                        100 * sum(priority[ok_idx[hard]]) / tot_pr))
+    wrap_plots(list(p1, p2), ncol = 2) +
+      plot_annotation(
+        title = ttl("Where to act now vs. where it is hard"),
+        subtitle = paste0("High impact = top ", round((1 - hi_impact_q) * 100),
+                          "% of cells by ecological impact; shown: the ",
+                          round(site_pct * 100), "% most / least feasible among them", note,
+                          ". ", grid_caption),
+        theme = theme(plot.title = element_text(size = 14, face = "bold")))
+  }
+
+  # ---- C. Feasibility class (colour) x impact (saturation) ----
+  map_feas_class <- function(extent, edge = 0.05) {
+    if (length(ok_idx) < 10) return(NULL)
+    imp <- spatial_grid$ecological_impact_score[ok_idx]
+    eas <- spatial_grid$management_opportunity_score[ok_idx]
+
+    fcut <- if (is.null(feas_class_cuts)) as.numeric(quantile(eas, c(1/3, 2/3))) else feas_class_cuts
+    fc   <- 1L + (eas > fcut[1]) + (eas > fcut[2])               # 1 low, 2 medium, 3 high
+    icut <- as.numeric(quantile(imp, c(0.25, 0.5, 0.75)))
+    il   <- 1L + (imp > icut[1]) + (imp > icut[2]) + (imp > icut[3])   # 1..4
+
+    base_col <- c("#c0392b", "#e67e22", "#1e8449")               # red, orange, green
+    pal <- lapply(base_col, function(b) colorRampPalette(c("#f7f7f7", b))(6)[3:6])  # light -> saturated
+    cols <- vapply(seq_along(fc), function(i) pal[[fc[i]]][il[i]], "")
+
+    d <- spatial_grid[ok_idx, ]
+    d$fill_col <- cols
+    d <- d[order(il), ]                                          # most saturated on top
+
+    p <- base_map() +
+      geom_spatvector(data = d, aes(fill = fill_col, colour = fill_col), linewidth = edge) +
+      scale_fill_identity() + scale_colour_identity()
+    p <- map_finish(p, extent, ttl("Feasibility class and ecological impact"),
+                    paste0("Green = high feasibility (short-term), orange = medium (longer-term), ",
+                           "red = low (hard); stronger colour = higher impact", note),
+                    paste0("Feasibility classes: ",
+                           if (is.null(feas_class_cuts)) "terciles of ease within this scope"
+                           else paste("fixed cut-offs", paste(feas_class_cuts, collapse = " / ")),
+                           ". Impact: quartiles. ", grid_caption))
+
+    leg <- expand.grid(imp = 1:4, feas = 1:3)
+    leg$col <- mapply(function(i, f) pal[[f]][i], leg$imp, leg$feas)
+    p_leg <- ggplot(leg, aes(imp, feas, fill = col)) +
+      geom_tile(colour = "white") + scale_fill_identity() +
+      scale_x_continuous(breaks = c(1, 4), labels = c("low", "high"), expand = c(0, 0)) +
+      scale_y_continuous(breaks = 1:3, labels = c("Low (hard)", "Medium", "High (easy)"), expand = c(0, 0)) +
+      labs(x = "Ecological impact \u2192", y = "Feasibility \u2192") +
+      theme_minimal(base_size = 8) + theme(panel.grid = element_blank())
+    p + inset_element(p_leg, left = 0.02, bottom = 0.02, right = 0.30, top = 0.34)
+  }
+
+  # ---- D. Top 10% of cells for each pressure ("where do I get most from tackling X?") ----
+  # Within one pressure, ranking by recoverable impact = ranking by impact (feasibility is a
+  # constant per pressure), so this answers "where is the impact of this pressure highest".
+  map_pressure_top <- function(extent, edge = 0.05, ncol = 3) {
+    att <- res$att
+    panels <- lapply(keys, function(k) {
+      r   <- att[[paste0("recoverable_", k)]]
+      pos <- which(!is.na(r) & r > 0)
+      p <- base_map(); sub <- "no cells with impact from this pressure"
+      if (length(pos) > 0) {
+        sel <- pos[r[pos] >= quantile(r[pos], 1 - top_pressure_pct)]
+        p <- p + geom_spatvector(data = spatial_grid[sel, ], fill = pressure_cols[[k]],
+                                 colour = pressure_cols[[k]], linewidth = edge)
+        sub <- sprintf("%d cells hold %.0f%% of its recoverable impact",
+                       length(sel), 100 * sum(r[sel]) / sum(r[pos]))
+      }
+      map_finish(p, extent, pressure_labels[[k]], sub) +
+        theme(plot.title = element_text(size = 11, face = "bold"),
+              plot.subtitle = element_text(size = 8))
+    })
+    out <- wrap_plots(panels, ncol = ncol) +
+      plot_annotation(title = ttl(paste0("Top ", round(top_pressure_pct * 100),
+                                         "% of cells per pressure")),
+                      subtitle = paste0("Where tackling each pressure gives the largest recoverable impact", note),
+                      theme = theme(plot.title = element_text(size = 14, face = "bold")))
+    attr(out, "panels") <- setNames(panels, keys)
+    out
+  }  
+  
+          builders <- list(quickwin_priority_map = map_priority, bivariate_map = map_bivariate,
+                   lead_action_map = map_lead_action, priority_areas_map = map_priority_areas,
+                   hotspot_map = map_hotspots,
+                   unique_pressures_map = map_unique_pressures,
+                   lead_action_all_map = map_lead_action_all,
+                   feasibility_impact_map = map_feas_class)
+
+  plots <- list()
+  for (nm in names(builders)) {
+    p <- builders[[nm]](extent, edge = if (width >= 14) 0.3 else 0.15)
+    plots[[nm]] <- p
+    if (!is.null(p)) save_map(p, nm, extent, width)
+  }
+
+  plots$pressure_maps <- map_pressures(extent, edge = if (width >= 14) 0.3 else 0.15)
+  pd <- pressure_fig_dims(extent, width, length(keys))
+  ggsave(file.path(outdir, "pressure_maps.png"), plots$pressure_maps,
+         width = pd[1], height = pd[2], dpi = 300)
+
+  # one PNG per pressure
+  pp_dir <- file.path(outdir, "pressures_single")
+  dir.create(pp_dir, showWarnings = FALSE, recursive = TRUE)
+  for (k in keys) {
+    p1 <- attr(plots$pressure_maps, "panels")[[k]] +
+      ggtitle(ttl(pressure_labels[[k]])) +
+      theme(legend.position = "right", plot.title = element_text(size = 14, face = "bold"))
+    ggsave(file.path(pp_dir, paste0("pressure_", k, ".png")), p1,
+           width = width, height = fig_height(extent, width), dpi = 300)
+  }
+  
+    # new multi-panel applied maps
+  edge_m <- if (width >= 14) 0.3 else 0.15
+    for (nm in c("impact_feasibility_map", "quickwin_sites_map")) {
+    p <- switch(nm, impact_feasibility_map = map_impact_feasibility(extent, edge_m),
+                    quickwin_sites_map     = map_site_types(extent, edge_m))
+    plots[[nm]] <- p
+    if (!is.null(p)) {
+      dm <- pressure_fig_dims(extent, width, 2, ncol = 2)
+      save_both(p, nm, dm[1], dm[2])
+    }
+  }
+
+    plots$pressure_top_maps <- map_pressure_top(extent, edge_m)
+  pd2 <- pressure_fig_dims(extent, width, length(keys))
+  save_both(plots$pressure_top_maps, "pressure_top10_maps", pd2[1], pd2[2])
+
+  pt_dir <- file.path(outdir, "pressures_top10_single")
+  dir.create(pt_dir, showWarnings = FALSE, recursive = TRUE)
+  for (k in keys) {
+    p1 <- attr(plots$pressure_top_maps, "panels")[[k]] +
+      ggtitle(ttl(paste0(pressure_labels[[k]], ": top ", round(top_pressure_pct * 100), "% of cells")))
+    save_both(p1, paste0("pressure_top10_", k), width, fig_height(extent, width), dir = pt_dir)
+  }
+
+  # Optional regional zooms (EU level only)
+  if (!is.null(zooms)) {
+    for (r in names(zooms)) for (nm in names(builders)) {
+      p <- builders[[nm]](zooms[[r]], edge = 0.05)
+      if (!is.null(p)) save_map(p, paste0(nm, "_", r), zooms[[r]], 10)
+    }
+  }
+
+  # Decision space
+  plot_df <- data.frame(ease = res$ease_vec, impact = res$impact_vec,
+                        lead_action = res$att$lead_action, in_area = !is.na(res$area_id))
+  plot_df <- plot_df[res$classifiable, ]
+  if (nrow(plot_df) > 0) {
+    p_space <- ggplot(plot_df, aes(ease, impact)) +
+      { if (!anyNA(res$ease_breaks))
+          list(geom_vline(xintercept = res$ease_breaks[2:3], linetype = "dashed", colour = "grey55"),
+               geom_hline(yintercept = res$impact_breaks[2:3], linetype = "dashed", colour = "grey55")) } +
+      geom_point(aes(colour = lead_action), alpha = 0.55, size = 1.3) +
+      geom_point(data = subset(plot_df, in_area), shape = 21, fill = NA, colour = "black",
+                 size = 2.6, stroke = 0.7) +
+      annotate("text", x = Inf, y = Inf, label = "Quick wins", hjust = 1.1, vjust = 1.6, fontface = "bold") +
+      scale_y_log10() +
+      scale_colour_manual(values = pressure_cols, labels = pressure_labels, name = "Lead action") +
+      labs(title = ttl("Where the quick wins sit"),
+           subtitle = "Each point is a 4 x 4 km cell; ringed points belong to a priority area. Dashed lines = tercile breaks.",
+           x = "Ease of management (impact-weighted feasibility) \u2192",
+           y = "Ecological impact (log scale) \u2192") +
+      theme_bw()
+    plots$decision_space <- p_space
+    ggsave(file.path(outdir, "decision_space_scatter.png"), p_space, width = 10, height = 7, dpi = 300)
+  }
+
+  # What drives each priority area
+  if (!is.null(area_summary)) {
+    lab <- sprintf("Area %d (%.1f\u00B0E, %.1f\u00B0N)", area_summary$priority_area_id,
+                   area_summary$lon, area_summary$lat)
+    names(lab) <- area_summary$priority_area_id
+    sp <- pressure_shares
+    sp$area_label <- factor(lab[as.character(sp$priority_area_id)], levels = rev(lab))
+    sp$pressure <- factor(sp$pressure, levels = keys)
+    p_comp <- ggplot(sp, aes(share, area_label, fill = pressure)) +
+      geom_col(width = 0.75) +
+      scale_fill_manual(values = pressure_cols, labels = pressure_labels, name = "Pressure") +
+      scale_x_continuous(labels = function(x) paste0(x * 100, "%"), expand = c(0, 0)) +
+      labs(title = ttl("What drives each priority area"),
+           subtitle = "Share of the area's recoverable (impact x feasibility) by pressure; areas ranked top to bottom",
+           x = "Share of recoverable impact", y = NULL) +
+      theme_minimal() + theme(panel.grid.major.y = element_blank())
+    plots$composition <- p_comp
+    ggsave(file.path(outdir, "priority_area_composition.png"), p_comp, width = 10,
+           height = max(3.5, 0.5 * nrow(area_summary) + 1.5), dpi = 300)
+  }
+
+  # Score distribution and concentration
+  pos_df <- data.frame(priority = priority[priority > 0])
+  pct_lines <- data.frame(p = c("50%", "90%", "99%"), v = quantile(pos_df$priority, c(0.5, 0.9, 0.99)))
+  p_hist <- ggplot(pos_df, aes(priority)) +
+    geom_histogram(bins = 60, fill = "#2a7f9e") +
+    geom_vline(data = pct_lines, aes(xintercept = v), linetype = "dashed") +
+    geom_text(data = pct_lines, aes(x = v, y = Inf, label = p), angle = 90, vjust = -0.4, hjust = 1.1, size = 3) +
+    scale_x_log10() +
+    labs(title = "Quick-win score (cells with priority > 0)", x = "Addressable impact (log scale)", y = "Cells") +
+    theme_bw()
+  ord_vals <- sort(priority, decreasing = TRUE)
+  conc_df <- data.frame(cells_pct = 100 * seq_len(n) / n, score_pct = 100 * cumsum(ord_vals) / sum(ord_vals))
+  p_conc <- ggplot(conc_df, aes(cells_pct, score_pct)) +
+    geom_line(colour = "#d7191c", linewidth = 1) +
+    geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey50") +
+    labs(title = "Concentration of the score", subtitle = "Share of total score held by the top x% of cells",
+         x = "Top x% of cells", y = "Share of total score (%)") +
+    theme_bw()
+  plots$distribution <- p_hist + p_conc
+  ggsave(file.path(outdir, "score_distribution.png"), plots$distribution, width = 13, height = 5, dpi = 300)
+  plots
+}
+```
+
+# EU level: spatial analysis with all included pressures
+
+```{r eu-run}
+res_eu <- run_spatial_analysis(grid_scored, pressure_keys,
+                               outdir = file.path(outdir_root, "EU"),
+                               scope_label = "EU", verbose = TRUE)
+```
+
+## Global spatial autocorrelation (EU)
+
+```{r eu-moran, results='asis'}
+fmt_tbl(res_eu$moran, caption = "Global Moran's I, EU (queen contiguity).")
+```
+
+## Priority areas (EU)
+
+The column `countries` shows in which country (or countries) each EU-level priority area lies.
+
+```{r eu-areas, results='asis'}
+if (!is.null(res_eu$area_summary)) {
+  cols <- c("priority_area_id", "n_cells", "area_km2", "total_posidonia_km2",
+            "mean_addressable_impact", "mean_ease", "lead_action", "lead_action_share", "countries")
+  fmt_tbl(res_eu$area_summary[, cols], caption = "Delineated priority areas, EU level.")
+} else cat("No priority areas met all delineation criteria.\n")
+```
+
+## Figures (EU)
+
+```{r eu-figs}
+figs_eu <- make_figures(res_eu, extent = eu_extent, note = note_txt, width = 14,
+                        zooms = if (make_zoom_maps) zoom_extents else NULL)
+for (nm in c("quickwin_priority_map", "bivariate_map", "impact_feasibility_map",
+             "feasibility_impact_map", "quickwin_sites_map", "pressure_top_maps",
+             "lead_action_map", "priority_areas_map", "hotspot_map",
+             "decision_space", "composition", "distribution")) {
+  if (!is.null(figs_eu[[nm]])) print(figs_eu[[nm]])
+}
+```
+
+# Country level: the same analysis per EU country
+
+Each country is analysed on its own cells. Countries with fewer than `min_cells_country` cells are
+skipped (and listed below). All figures and tables are written to
+`output_spatial_analysis/<run_tag>/<ISO3>/`.
+
+```{r country-run, results='hide'}
+countries <- sort(unique(na.omit(grid_scored$country)))
+res_countries <- list(); figs_countries <- list(); skipped <- character(0)
+
+for (cc in countries) {
+  sub <- grid_scored[which(grid_scored$country == cc), ]
+  if (nrow(sub) < min_cells_country || sum(sub$conservation_priority_score > 0) < 10) {
+    skipped <- c(skipped, paste0(cc, " (", nrow(sub), " cells)"))
+    next
+  }
+  res_countries[[cc]] <- run_spatial_analysis(sub, pressure_keys,
+                                              outdir = file.path(outdir_root, cc),
+                                              scope_label = cc, verbose = FALSE)
+  figs_countries[[cc]] <- make_figures(res_countries[[cc]], extent = scope_extent(sub),
+                                       note = note_txt, width = 10)
+}
+cat("Analysed:", paste(names(res_countries), collapse = ", "), "\n")
+cat("Skipped:", if (length(skipped)) paste(skipped, collapse = ", ") else "none", "\n")
+```
+
+```{r country-skipped, echo=FALSE, results='asis'}
+if (length(skipped) > 0)
+  cat("Skipped (too few cells):", paste(skipped, collapse = ", "), "\n")
+```
+
+## Country overview
+
+```{r country-overview, results='asis'}
+overview <- do.call(rbind, lapply(names(res_countries), function(cc) {
+  r <- res_countries[[cc]]
+  top <- r$priority >= quantile(r$priority, 0.90)
+  tl <- sort(table(r$spatial_grid$lead_action[top]), decreasing = TRUE)
+  data.frame(country = cc, name = unname(country_names[cc]), cells = r$n,
+             cells_priority_gt0 = sum(r$priority > 0),
+             morans_I_rank = r$moran$observed_I[1], moran_p = r$moran$permutation_p[1],
+             gi_hotspot_cells = r$n_hot,
+             n_priority_areas = if (is.null(r$area_summary)) 0L else nrow(r$area_summary),
+             top_lead_action_top10pct = if (length(tl)) names(tl)[1] else NA_character_)
+}))
+write.csv(overview, file.path(outdir_root, "country_overview.csv"), row.names = FALSE)
+fmt_tbl(overview, caption = "Country-level overview.")
+
+# All priority areas (EU and countries) in one table / one file
+all_areas <- do.call(rbind, c(list(res_eu$area_summary),
+                              lapply(res_countries, function(r) r$area_summary)))
+if (!is.null(all_areas)) {
+  write.csv(all_areas, file.path(outdir_root, "priority_areas_EU_and_countries.csv"), row.names = FALSE)
+  pa_all <- c(list(EU = res_eu$priority_areas), lapply(res_countries, function(r) r$priority_areas))
+  pa_all <- Filter(Negate(is.null), pa_all)
+  if (length(pa_all) > 0) {
+    pa_list <- lapply(names(pa_all), function(s) {
+      v <- pa_all[[s]][, "priority_area_id"]
+      v$scope <- s
+      v
+    })
+    writeVector(do.call(rbind, pa_list),
+                file.path(outdir_root, "priority_areas_EU_and_countries.gpkg"), overwrite = TRUE)
+  }
+}
+```
+
+## Results per country
+
+```{r country-results, results='asis', fig.height=5.5}
+for (cc in names(res_countries)) {
+  r <- res_countries[[cc]]
+  cat("\n\n### ", country_names[[cc]], " (", cc, ")\n\n", sep = "")
+  cat("Cells: ", r$n, "; Moran's I (", gi_on, "): ", round(r$moran$observed_I[1], 3),
+      " (p = ", r$moran$permutation_p[1], "); Gi* hotspot cells: ", r$n_hot, ".\n\n", sep = "")
+  if (!is.null(r$area_summary)) {
+    cols <- c("priority_area_id", "n_cells", "area_km2", "total_posidonia_km2",
+              "mean_addressable_impact", "mean_ease", "lead_action", "lead_action_share")
+    fmt_tbl(r$area_summary[, cols], caption = paste("Priority areas,", country_names[[cc]]))
+  } else cat("No priority areas met all delineation criteria.\n\n")
+  for (nm in country_figs_to_print) {
+    if (!is.null(figs_countries[[cc]][[nm]])) print(figs_countries[[cc]][[nm]])
+    cat("\n\n")
+  }
+}
+```
+
+## Sensitivity analysis
+
+### Scoring variants: weights and intensity transformation
+
+```{r sens-scoring, results='asis'}
+set.seed(42)
+sens_dir <- file.path(outdir_root, "sensitivity")
+dir.create(sens_dir, showWarnings = FALSE, recursive = TRUE)
+
+k        <- pressure_keys
+nk       <- length(k)
+src_cols <- setNames(pressure_registry$source_col, pressure_registry$key)
+
+# ---- intensity transformations (all end up scaled 0-1; zeros stay 0) ----
+transform_fun <- function(x, type) {
+  x[is.na(x)] <- 0; x <- pmax(x, 0)
+  pos <- x > 0
+  if (!any(pos)) return(x)
+  out <- switch(type,
+    max    = x,                                   # current method
+    log    = log1p(x / min(x[pos])),              # scale-free log
+    sqrt   = sqrt(x),
+    winsor = pmin(x, quantile(x[pos], 0.99)),     # cap at 99th percentile
+    pctile = { r <- numeric(length(x)); r[pos] <- rank(x[pos]) / sum(pos); r },
+    stop("Unknown transform: ", type))
+  out / max(out)
+}
+
+# ---- the scoring pipeline as a function (same maths as Stage 2) ----
+score_fun <- function(impact_w = impact_weights, feas_w = feasibility_weights,
+                      transform = "max") {
+  inten <- sapply(k, function(p) transform_fun(raw_df[[src_cols[[p]]]], transform))
+  inten <- matrix(inten, nrow = nrow(raw_df), dimnames = list(NULL, k))
+  imp <- sweep(inten, 2, impact_w[k], "*") * posidonia_score
+  rec <- sweep(imp, 2, feas_w[k], "*")
+  pr <- rowSums(rec); im <- rowSums(imp)
+  list(priority = pr, impact = im,
+       lead = ifelse(pr > 0, k[max.col(rec, ties.method = "first")], NA_character_))
+}
+
+base <- score_fun()
+# sanity check: must reproduce the score used everywhere else
+stopifnot(isTRUE(all.equal(base$priority, grid_scored$conservation_priority_score)))
+
+feas_scaled <- function(scaling) {
+  f <- switch(scaling, mean5 = feas_raw / 5, minus1over4 = (feas_raw - 1) / 4,
+              squared = (feas_raw / 5)^2, stop("Unknown scaling"))
+  f[is.na(f)] <- mean(f, na.rm = TRUE)
+  f
+}
+
+top_set <- function(p, frac = 0.10) p > 0 & p >= quantile(p, 1 - frac)
+
+compare_scores <- function(v, ref = base) {
+  a <- top_set(ref$priority); b <- top_set(v$priority)
+  o <- sort(v$priority, decreasing = TRUE)
+  data.frame(
+    spearman_all   = cor(ref$priority, v$priority, method = "spearman"),
+    top10_jaccard  = sum(a & b) / sum(a | b),
+    lead_agreement = mean(ref$lead[a] == v$lead[a], na.rm = TRUE),
+    top1pct_share  = sum(o[seq_len(ceiling(0.01 * length(o)))]) / sum(o))
+}
+
+eq_imp  <- setNames(rep(1 / nk, nk), k)
+no_feas <- setNames(rep(1, nk), k)
+
+score_variants <- list(
+  "Baseline (survey weights, max-scaling)" = base,
+  # --- weights test ---
+  "Equal impact weights"                    = score_fun(impact_w = eq_imp),
+  "No feasibility weighting"               = score_fun(feas_w = no_feas),
+  "Equal impact + no feasibility"          = score_fun(impact_w = eq_imp, feas_w = no_feas),
+  "Feasibility (mean-1)/4"                 = score_fun(feas_w = feas_scaled("minus1over4")),
+  "Feasibility squared"                    = score_fun(feas_w = feas_scaled("squared")),
+  # --- transformation test ---
+  "Intensity: log"                         = score_fun(transform = "log"),
+  "Intensity: sqrt"                        = score_fun(transform = "sqrt"),
+  "Intensity: winsorised at 99%"           = score_fun(transform = "winsor"),
+  "Intensity: percentile rank"             = score_fun(transform = "pctile"))
+
+cat("Impact weights range:", round(range(impact_weights), 3),
+    "| feasibility range:", round(range(feasibility_weights), 3), "\n\n")
+
+variant_tbl <- do.call(rbind, lapply(names(score_variants)[-1], function(nm)
+  cbind(variant = nm, compare_scores(score_variants[[nm]]))))
+variant_tbl <- rbind(cbind(variant = names(score_variants)[1], compare_scores(base)), variant_tbl)
+fmt_tbl(variant_tbl, caption = "Agreement of each scoring variant with the baseline score.")
+write.csv(variant_tbl, file.path(sens_dir, "scoring_variants.csv"), row.names = FALSE)
+
+# lead action among the top 5% of cells, per variant
+lead_tbl <- sapply(score_variants, function(v)
+  table(factor(v$lead[top_set(v$priority, 0.05)], levels = k)))
+rownames(lead_tbl) <- pressure_labels[k]
+fmt_tbl(lead_tbl, caption = "Lead action in the top 5% of cells, per scoring variant.")
+write.csv(lead_tbl, file.path(sens_dir, "lead_action_by_variant.csv"))
+
+# ---- Monte Carlo: perturb every survey weight by +/-50% ----
+n_mc <- 500
+mc_stats <- matrix(NA_real_, n_mc, 3,
+                   dimnames = list(NULL, c("spearman", "top10_jaccard", "lead_agreement")))
+mc_hits <- numeric(nrow(raw_df))
+for (i in seq_len(n_mc)) {
+  iw <- setNames(impact_weights[k] * runif(nk, 0.5, 1.5), k); iw <- iw / sum(iw)
+  fw <- setNames(pmin(1, feasibility_weights[k] * runif(nk, 0.5, 1.5)), k)
+  v  <- score_fun(impact_w = iw, feas_w = fw)
+  mc_stats[i, ] <- unlist(compare_scores(v)[1:3])
+  mc_hits <- mc_hits + top_set(v$priority)
+}
+mc_stab  <- mc_hits / n_mc
+base_top <- top_set(base$priority)
+mc_tbl <- data.frame(
+  metric = colnames(mc_stats),
+  median = apply(mc_stats, 2, median),
+  p05    = apply(mc_stats, 2, quantile, 0.05),
+  p95    = apply(mc_stats, 2, quantile, 0.95))
+fmt_tbl(mc_tbl, caption = paste0("Weight perturbation (", n_mc, " runs, each weight x U(0.5, 1.5))."))
+cat("Baseline top-10% cells that stay in the top 10% in >= 90% of runs:",
+    round(100 * mean(mc_stab[base_top] >= 0.9), 1), "%\n\n")
+```
+
+### Sensitivity of the spatial analysis (priority-area delineation)
+
+```{r sens-grid, results='asis'}
+# ---- parameter levels (the current settings are always added) ----
+gi_bands         <- sort(unique(c(8, 12, 16, gi_distance_km)))
+win_scales_s     <- sort(unique(c(8, 16, 32, delineation_km)))
+q_levels         <- c(0.50, 0.75, 0.90)
+min_cells_levels <- sort(unique(c(3, 5, min_area_cells)))
+gates            <- c("none", "z196", "fdr")   # none = current; z196 = unadjusted z > 1.96; fdr = BH-adjusted p < 0.05
+values           <- unique(c(gi_on, "rank", "raw"))
+
+qt <- function(x, q) { x <- x[x > 0]; if (length(x)) as.numeric(quantile(x, q)) else Inf }
+
+flood_components <- function(cand, nb) {
+  id <- rep(NA_integer_, length(cand)); kk <- 0L
+  for (i in which(cand)) {
+    if (!is.na(id[i])) next
+    kk <- kk + 1L; queue <- i; id[i] <- kk; h <- 1L
+    while (h <= length(queue)) {
+      nbr <- nb[[queue[h]]]
+      new <- nbr[cand[nbr] & is.na(id[nbr])]
+      if (length(new) > 0) { id[new] <- kk; queue <- c(queue, new) }
+      h <- h + 1L
+    }
+  }
+  id
+}
+
+# everything that does not depend on the delineation thresholds is computed once per scope
+prep_scope <- function(grid, priority, gi_bands, win_scales) {
+  n <- nrow(grid); coords <- crds(centroids(grid)); ids <- as.character(seq_len(n))
+  nb   <- dnearneigh(coords, d1 = 0, d2 = 4000 * sqrt(2) + 1, row.names = ids, longlat = FALSE)
+  vals <- list(rank = rank(priority) / n, raw = priority)
+  high <- priority > 0 & priority >= qt(priority, 0.90)
+  win  <- lapply(setNames(win_scales, win_scales), function(s)
+    include.self(dnearneigh(coords, d1 = 0, d2 = s * 1000, row.names = ids, longlat = FALSE)))
+  wmean <- lapply(vals, function(v) lapply(win, function(w) vapply(w, function(i) mean(v[i]), 0)))
+  wprop <- lapply(win, function(w) vapply(w, function(i) mean(high[i]), 0))
+  gi <- lapply(vals, function(v) lapply(setNames(gi_bands, gi_bands), function(b) {
+    nbb <- include.self(dnearneigh(coords, d1 = 0, d2 = b * 1000, row.names = ids, longlat = FALSE))
+    z <- as.numeric(localG(v, nb2listw(nbb, style = "W", zero.policy = TRUE), zero.policy = TRUE))
+    z[!is.finite(z)] <- 0
+    list(z = z, fdr = z > 0 & p.adjust(pnorm(z, lower.tail = FALSE), "BH") < 0.05)
+  }))
+  list(n = n, nb = nb, wmean = wmean, wprop = wprop, gi = gi)
+}
+
+run_one <- function(ca, value, gi_km, delin, q, minc, gate) {
+  d  <- as.character(delin)
+  wm <- ca$wmean[[value]][[d]]; wp <- ca$wprop[[d]]
+  cand <- wm >= qt(wm, q) & wp >= qt(wp, q)
+  if (gate != "none") {
+    g <- ca$gi[[value]][[as.character(gi_km)]]
+    cand <- cand & (if (gate == "fdr") g$fdr else g$z > 1.96)
+  }
+  cand[is.na(cand)] <- FALSE
+  id   <- flood_components(cand, ca$nb)
+  sz   <- table(id)
+  keep <- as.integer(names(sz)[sz >= minc])
+  list(n_areas = length(keep), n_cells = sum(!is.na(id) & id %in% keep),
+       cells = !is.na(id) & id %in% keep)
+}
+
+# ---- scopes: EU + every analysed country ----
+scopes <- list(EU = grid_scored)
+for (cc in names(res_countries)) scopes[[cc]] <- grid_scored[which(grid_scored$country == cc), ]
+
+# ---- parameter grid ----
+param_grid <- expand.grid(value = values, gi_km = gi_bands, delin = win_scales_s,
+                          q = q_levels, minc = min_cells_levels, gate = gates,
+                          stringsAsFactors = FALSE)
+param_grid <- param_grid[!(param_grid$gate == "none" & param_grid$gi_km != gi_bands[1]), ]
+param_grid$gi_km[param_grid$gate == "none"] <- NA     # Gi* band is irrelevant without the gate
+rownames(param_grid) <- NULL
+
+is_base_row <- function(d) d$value == gi_on & d$delin == delineation_km & d$q == 0.75 &
+  d$minc == min_area_cells & d$gate == "none"
+stopifnot(sum(is_base_row(param_grid)) == 1)
+cat("Configurations per scope:", nrow(param_grid), "| scopes:", length(scopes), "\n\n")
+
+sens_res <- list(); sens_sets <- list()
+for (sc in names(scopes)) {
+  g  <- scopes[[sc]]
+  ca <- prep_scope(g, g$conservation_priority_score, gi_bands, win_scales_s)
+  runs <- lapply(seq_len(nrow(param_grid)), function(i) {
+    p <- param_grid[i, ]
+    run_one(ca, p$value, p$gi_km, p$delin, p$q, p$minc, p$gate)
+  })
+  base_cells <- runs[[which(is_base_row(param_grid))]]$cells
+  sens_sets[[sc]] <- do.call(cbind, lapply(runs, `[[`, "cells"))
+  sens_res[[sc]] <- cbind(
+    scope = sc, param_grid,
+    n_areas = vapply(runs, `[[`, 0L, "n_areas"),
+    n_cells = vapply(runs, `[[`, 0L, "n_cells"),
+    jaccard = vapply(runs, function(r) {
+      u <- sum(r$cells | base_cells)
+      if (u == 0) NA_real_ else sum(r$cells & base_cells) / u }, 0))
+}
+sens_all <- do.call(rbind, sens_res)
+write.csv(sens_all, file.path(sens_dir, "sensitivity_grid_all_runs.csv"), row.names = FALSE)
+
+# ---- 1. what the Gi* gate does at the baseline settings ----
+gate_tbl <- sens_all[sens_all$value == gi_on & sens_all$delin == delineation_km &
+                     sens_all$q == 0.75 & sens_all$minc == min_area_cells &
+                     (sens_all$gate == "none" | sens_all$gi_km == gi_distance_km),
+                     c("scope", "gate", "n_areas", "n_cells")]
+fmt_tbl(gate_tbl, caption = "Priority areas at baseline settings, by Gi* gate (none / z > 1.96 / FDR).")
+
+# ---- 2. how much each parameter matters (EU, median over all other settings) ----
+eu <- sens_all[sens_all$scope == "EU", ]
+param_summary <- do.call(rbind, lapply(c("value", "gi_km", "delin", "q", "minc", "gate"), function(p) {
+  d <- data.frame(level = as.character(eu[[p]]), n_areas = eu$n_areas,
+                  n_cells = eu$n_cells, jaccard = eu$jaccard)
+  d <- d[!is.na(d$level), ]
+  a <- aggregate(cbind(n_areas, n_cells, jaccard) ~ level, data = d,
+                 FUN = function(x) median(x, na.rm = TRUE), na.action = na.pass)
+  cbind(parameter = p, a)
+}))
+fmt_tbl(param_summary, caption = "EU level: median result per parameter level (jaccard = overlap with baseline cells).")
+
+# ---- 3. per-scope robustness summary ----
+scope_summary <- do.call(rbind, lapply(split(sens_all, sens_all$scope), function(d) {
+  b <- d[is_base_row(d), ]
+  data.frame(scope = d$scope[1], baseline_areas = b$n_areas,
+             min_areas = min(d$n_areas), median_areas = median(d$n_areas),
+             max_areas = max(d$n_areas),
+             pct_configs_with_area = 100 * mean(d$n_areas > 0),
+             median_jaccard = median(d$jaccard, na.rm = TRUE),
+             median_jaccard_gated = median(d$jaccard[d$gate != "none"], na.rm = TRUE))
+}))
+fmt_tbl(scope_summary, caption = "Robustness of priority areas per scope across all configurations.")
+write.csv(scope_summary, file.path(sens_dir, "sensitivity_scope_summary.csv"), row.names = FALSE)
+
+# ---- 4. plot: overlap with baseline per parameter level (EU) ----
+long <- do.call(rbind, lapply(c("value", "gi_km", "delin", "q", "minc", "gate"), function(p) {
+  lv <- eu[[p]]
+  data.frame(parameter = p, level = factor(as.character(lv), levels = as.character(sort(unique(lv)))),
+             jaccard = eu$jaccard)
+}))
+long <- long[!is.na(long$level), ]
+p_sens <- ggplot(long, aes(level, jaccard)) +
+  geom_boxplot(fill = "#2a7f9e", alpha = 0.6, outlier.size = 0.8) +
+  facet_wrap(~ parameter, scales = "free_x") +
+  labs(title = "Sensitivity of EU priority areas to analysis settings",
+       subtitle = "Each box: overlap (Jaccard) of the delineated cells with the baseline, across all other settings",
+       x = NULL, y = "Jaccard overlap with baseline") +
+  theme_bw()
+print(p_sens)
+ggsave(file.path(sens_dir, "sensitivity_jaccard_EU.png"), p_sens, width = 10, height = 6, dpi = 300)
+
+# ---- 5. cell-level stability layer for QGIS: share of configurations in which a cell is in a priority area ----
+stab <- grid_scored
+stab$area_stability <- rowMeans(sens_sets$EU)
+stab$mc_top10_stability <- mc_stab          # from the weight perturbation above
+writeVector(stab, file.path(sens_dir, "EU_cell_stability.gpkg"), overwrite = TRUE)
+cat("EU cells in a priority area in >= 50% of configurations:", sum(stab$area_stability >= 0.5), "\n\n")
+
+# ---- 6. scoring variants x spatial analysis (baseline delineation settings) ----
+vres <- list()
+for (vn in names(score_variants)) for (sc in names(scopes)) {
+  idx <- if (sc == "EU") seq_len(nrow(raw_df)) else which(raw_df$country == sc)
+  ca  <- prep_scope(scopes[[sc]], score_variants[[vn]]$priority[idx], gi_distance_km, delineation_km)
+  vres[[paste(vn, sc, sep = "|")]] <- list(variant = vn, scope = sc,
+    r = run_one(ca, gi_on, gi_distance_km, delineation_km, 0.75, min_area_cells, "none"))
+}
+base_cells_by_scope <- lapply(setNames(names(scopes), names(scopes)), function(sc)
+  vres[[paste(names(score_variants)[1], sc, sep = "|")]]$r$cells)
+vtab <- do.call(rbind, lapply(vres, function(x) {
+  b <- base_cells_by_scope[[x$scope]]
+  u <- sum(x$r$cells | b)
+  data.frame(variant = x$variant, scope = x$scope, n_areas = x$r$n_areas,
+             jaccard = if (u == 0) NA_real_ else sum(x$r$cells & b) / u)
+}))
+ord_r <- names(score_variants); ord_c <- names(scopes)
+fmt_tbl(tapply(vtab$jaccard, list(vtab$variant, vtab$scope), identity)[ord_r, ord_c],
+        caption = "Overlap of priority-area cells with the baseline, per scoring variant and scope.")
+fmt_tbl(tapply(vtab$n_areas, list(vtab$variant, vtab$scope), identity)[ord_r, ord_c],
+        caption = "Number of priority areas, per scoring variant and scope.")
+write.csv(vtab, file.path(sens_dir, "scoring_variants_x_spatial.csv"), row.names = FALSE)
+```
+
+## Export maps (PDF) and GIS layers (GeoPackage)
+
+```{r export-maps, results='asis'}
+maps_root <- here::here("output_maps")
+# To keep runs with different excluded pressures apart, use instead:
+# maps_root <- here::here("output_maps", run_tag)
+
+map_names <- c("quickwin_priority_map", "bivariate_map", "lead_action_map",
+               "priority_areas_map", "hotspot_map",
+               "unique_pressures_map", "lead_action_all_map", "feasibility_impact_map")
+
+# multi-panel figures, sized by pressure_fig_dims() inside export_scope()
+multi_names <- c("pressure_maps", "pressure_top_maps",
+                 "impact_feasibility_map", "quickwin_sites_map")
+
+export_scope <- function(res, figs, folder, extent, width) {
+  dir <- file.path(maps_root, folder)
+  dir.create(dir, recursive = TRUE, showWarnings = FALSE)
+
+  # ---- 1. PDFs (vector, so they stay sharp when zoomed) ----
+    for (nm in names(figs)) {
+    p <- figs[[nm]]
+    if (is.null(p)) { cat("  skipped (NULL):", nm, "\n"); next }
+    dims <- if (nm %in% map_names) {
+      c(width, fig_height(extent, width))
+    } else switch(nm,
+      decision_space         = c(10, 7),
+      composition            = c(10, max(3.5, 0.5 * nrow(res$area_summary) + 1.5)),
+      distribution           = c(13, 5),
+      pressure_maps          = ,
+      pressure_top_maps      = pressure_fig_dims(extent, width, length(res$pressure_keys)),
+      impact_feasibility_map = ,
+      quickwin_sites_map     = pressure_fig_dims(extent, width, 2, ncol = 2),
+      c(10, 7))
+    cat("  saving:", folder, "/", nm, "\n")
+    ggsave(file.path(dir, paste0(nm, ".pdf")), p,
+           width = dims[1], height = dims[2], device = grDevices::cairo_pdf)
+    ggsave(file.path(dir, paste0(nm, ".png")), p,
+           width = dims[1], height = dims[2], dpi = 300)
+  }
+
+  # ---- 2. GeoPackage for QGIS (EPSG:3035, one layer per spatial object) ----
+  gpkg <- file.path(dir, paste0(folder, "_quickwin_analysis.gpkg"))
+  if (file.exists(gpkg)) unlink(gpkg)
+
+  cells <- res$spatial_grid
+  cells$gi_hotspot <- as.integer(cells$gi_hotspot)   # logical -> integer, safest for GIS
+  cells$quick_win  <- as.integer(cells$quick_win)
+  writeVector(cells, gpkg, layer = "grid_cells", insert = FALSE)
+
+  if (!is.null(res$priority_areas)) {
+    area_cells <- cells[!is.na(cells$priority_area_id), ]
+    writeVector(area_cells, gpkg, layer = "priority_area_cells", insert = TRUE)
+
+    pa <- res$priority_areas
+    stats <- res$area_summary[, setdiff(names(res$area_summary), "scope")]
+    pa <- terra::merge(pa, stats, by = "priority_area_id")   # areas + their summary stats
+    writeVector(pa, gpkg, layer = "priority_areas", insert = TRUE)
+  }
+  invisible(dir)
+}
+
+# EU
+export_scope(res_eu, figs_eu, folder = "EU", extent = eu_extent, width = 14)
+
+# Countries (folder = country name, e.g. output_maps/Spain/)
+for (cc in names(res_countries)) {
+  r <- res_countries[[cc]]
+  export_scope(r, figs_countries[[cc]], folder = country_names[[cc]],
+               extent = scope_extent(r$spatial_grid), width = 10)
+}
+
+cat("Maps and GeoPackages written to:", maps_root, "\n")
+```
+
+
+# Session information
+
+```{r session}
+sessionInfo()
+```
